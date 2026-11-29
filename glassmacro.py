@@ -35,7 +35,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 import keyboard
 
-APP_NAME, APP_VER = "GlassMacro", "1.2.1"
+APP_NAME, APP_VER = "GlassMacro", "1.2.2"
 
 # Calibration lives in AppData, never beside the exe: a PyInstaller onefile
 # build unpacks to a temp folder that is deleted on exit, so anything saved
@@ -654,6 +654,35 @@ def cursor_pos():
     return int(round(p.x / s)), int(round(p.y / s))
 
 
+def key_is_down(name):
+    """Is the F key `name` (F1-F24) held right now? Asked of Windows itself,
+    so it is right even about a press no hook was listening for."""
+    m = re.fullmatch(r"F(\d{1,2})", str(name or ""))
+    if not m or not 1 <= int(m.group(1)) <= 24:
+        return False
+    try:                                         # VK_F1 is 0x70
+        return bool(_user32.GetAsyncKeyState(0x6F + int(m.group(1))) & 0x8000)
+    except Exception:
+        return False
+
+
+def wait_key_release(name, timeout=3.0, poll=0.02, is_down=None,
+                     sleep=time.sleep, clock=time.time):
+    """Wait (up to `timeout`) until the setup key is let go. A key held a
+    moment too long repeats by itself - Windows sends it again ~30 times a
+    second - and every repeat used to count as the NEXT press, saving the
+    launcher on the very spot Random was just saved on (GitHub issue #3:
+    "it shows that its like same as random")."""
+    is_down = is_down or key_is_down
+    end = clock() + timeout
+    while is_down(name) and clock() < end:
+        sleep(poll)
+
+
+# Two setup spots closer than this are one tile pressed twice.
+SAME_SPOT = 40
+
+
 def grab_gray():
     """The main screen, greyscale, in the 1080-tall picture."""
     return _virt(cv2.cvtColor(np.array(ImageGrab.grab()), cv2.COLOR_RGB2GRAY))
@@ -727,6 +756,11 @@ def cal_to_1080(cal):
 # moving Grenade Launcher from row 2 column 1 to row 1 column 5. A stored
 # offset pointed at Minigun.
 GRID_RIGHT, GRID_DOWN, GRID_UP, GRID_LEFT = 820, 620, 90, 90
+# A hunt over twenty tiles finds SOMETHING that looks a bit like the launcher,
+# so it needs a firmer match than one spot does, however low the Random
+# threshold has been turned down. The real launcher scores 0.91-0.92 there; a
+# wrong tile once passed at 0.71 (2026-09-28) and got clicked.
+GRID_MIN = 0.80
 
 
 def find_launcher_in_grid(cal, random_pos, threshold):
@@ -1323,7 +1357,11 @@ def _http(req, timeout):
 
 def release_info(timeout=6.0):
     """The newest published release, or None. A dict with:
-    version, page (release page), zip (download url or None), sha256.
+    version, page (release page), zip (download url or None), sha256,
+    exe (url of the release's GlassMacro.exe or None), exe_sha256.
+
+    From 1.2.2 an update downloads the exe itself; the zip is only still
+    published for versions up to 1.2.1, whose updater knows nothing else.
 
     Never raises - no network, a GitHub outage or a rate limit all just mean
     "no news", and the app carries on exactly as before.
@@ -1342,21 +1380,38 @@ def release_info(timeout=6.0):
         if not url.startswith(f"https://github.com/{REPO}/"):
             url = RELEASES_URL           # only ever open our own release page
         info = {"version": tag.lstrip("vV"), "page": url, "zip": None,
-                "sha256": None}
-        # the app zip, but only from THIS repo's releases and only with the
-        # fingerprint GitHub publishes for it - no fingerprint, no auto-update
+                "sha256": None, "exe": None, "exe_sha256": None}
+        # the app (exe or zip), but only from THIS repo's releases and only
+        # with the fingerprint GitHub publishes for it - no fingerprint, no
+        # auto-update
         for asset in data.get("assets") or []:
             name = str(asset.get("name") or "")
             link = str(asset.get("browser_download_url") or "")
             digest = str(asset.get("digest") or "")
-            if (re.fullmatch(r"GlassMacro-v[\d.]+\.zip", name)
-                    and link.startswith(ASSET_PREFIX)
+            if not (link.startswith(ASSET_PREFIX)
                     and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)):
+                continue
+            if (info["zip"] is None
+                    and re.fullmatch(r"GlassMacro-v[\d.]+\.zip", name)):
                 info["zip"], info["sha256"] = link, digest[7:].lower()
-                break
+            elif info["exe"] is None and name == "GlassMacro.exe":
+                info["exe"], info["exe_sha256"] = link, digest[7:].lower()
         return info
     except Exception:
         return None
+
+
+def update_sources(info):
+    """What an update can install from, best first: [(kind, url, sha256)].
+    The exe when the release has one (one 56 MB download, nothing to
+    unpack), else the zip. Empty when neither is there with its fingerprint
+    - then the release page does it by hand."""
+    out = []
+    for kind, url_key, sha_key in (("exe", "exe", "exe_sha256"),
+                                   ("zip", "zip", "sha256")):
+        if (info or {}).get(url_key) and info.get(sha_key):
+            out.append((kind, info[url_key], info[sha_key]))
+    return out
 
 
 def latest_release(timeout=6.0):
@@ -1431,16 +1486,44 @@ def stage_update(zip_path, stage_dir):
     return None
 
 
+def stage_exe_update(exe_path, stage_dir):
+    """Lay a downloaded GlassMacro.exe out exactly the way an unpacked
+    one-file update zip looks - GlassMacro\\GlassMacro.exe, the ONEFILE_MARK
+    in _internal and manifest.json next to it - so the hand-over and the swap
+    are the very same, well-tested path. Path of the staged exe, or None if
+    the file is not a Windows program at all.
+
+    COPIES rather than moves: a download antivirus is still holding then
+    fails with OSError, which stage_update_patiently waits out."""
+    with open(exe_path, "rb") as fh:
+        if fh.read(2) != b"MZ":
+            return None
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    folder = os.path.join(stage_dir, "GlassMacro")
+    os.makedirs(os.path.join(folder, "_internal"), exist_ok=True)
+    exe = os.path.join(folder, "GlassMacro.exe")
+    shutil.copy2(exe_path, exe)
+    with open(os.path.join(folder, "_internal", ONEFILE_MARK), "w",
+              encoding="utf-8") as fh:
+        fh.write("GlassMacro is one exe from 1.2.0 on.\n")
+    with open(os.path.join(stage_dir, "manifest.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump({"GlassMacro.exe": os.path.getsize(exe)}, fh)
+    return exe
+
+
 def stage_update_patiently(zip_path, stage_dir, tries=6, wait=3.0,
-                           on_wait=None, sleep=time.sleep):
-    """stage_update, with patience for antivirus. A fresh download can be
+                           on_wait=None, sleep=time.sleep, stage=None):
+    """stage_update (or `stage`: stage_exe_update for an exe download), with
+    patience for antivirus. A fresh download can be
     locked for a few seconds while Windows Defender checks it: on 2026-11-06
     an update failed with "[Errno 22] Invalid argument" on the zip 3 s after
     it arrived, and the very same update worked minutes later. So a locked
     zip gets more tries; a zip that is GONE (quarantined) is not waited for."""
+    stage = stage or stage_update
     for attempt in range(1, tries + 1):
         try:
-            return stage_update(zip_path, stage_dir)
+            return stage(zip_path, stage_dir)
         except OSError:
             if attempt == tries or not os.path.exists(zip_path):
                 raise
@@ -1608,6 +1691,13 @@ def finish_update(dst_dir, old_pid, old_version):
             pass
         note(f"update installed: {old_version} -> {APP_VER}")
     exe = os.path.join(dst_dir, "GlassMacro.exe")
+    # this process stands in the staging folder, and the app started below
+    # would inherit that as ITS working folder - which Windows then won't
+    # let anyone delete, so update\new\GlassMacro was left behind empty
+    try:
+        os.chdir(dst_dir)
+    except OSError:
+        pass
     if not ok:
         # if the old copy is open again (someone double-clicked it), leave it
         # be rather than starting a second one
@@ -6291,8 +6381,7 @@ class GlassMacro(ctk.CTk):
         write. Anything else: the release page does it by hand."""
         if not getattr(sys, "frozen", False):
             return False
-        info = self._update_info
-        if not info.get("zip") or not info.get("sha256"):
+        if not update_sources(self._update_info):
             return False
         here = os.path.dirname(os.path.abspath(sys.executable))
         probe = os.path.join(here, ".glassmacro-write-test")
@@ -6324,7 +6413,6 @@ class GlassMacro(ctk.CTk):
         version and close. Any failure: nothing changes."""
         try:
             os.makedirs(UPDATE_DIR, exist_ok=True)
-            zip_path = os.path.join(UPDATE_DIR, f"GlassMacro-v{info['version']}.zip")
             shown = [-1]
 
             def progress(done, total):
@@ -6335,18 +6423,33 @@ class GlassMacro(ctk.CTk):
                     self._ui(lambda p=pct, m=mb: self.set_state(
                         f"Updating to {info['version']}",
                         f"Downloading \u00b7 {p}%{m}", ACCENT))
-            if not download_update(info["zip"], info["sha256"], zip_path,
-                                   progress):
+            # the exe first; if that download fails, the zip (while releases
+            # still carry one) before giving up
+            got = None
+            for kind, url, sha in update_sources(info):
+                path = os.path.join(UPDATE_DIR,
+                                    f"GlassMacro-v{info['version']}.{kind}")
+                shown[0] = -1
+                if download_update(url, sha, path, progress):
+                    got = (kind, path)
+                    break
+                self._ui(lambda k=kind: self.log(
+                    f"update: the {k} download didn't arrive in one piece"))
+            if not got:
                 raise RuntimeError("the download didn't arrive in one piece")
-            self._ui(lambda: self.set_state(f"Updating to {info['version']}",
-                                            "Unpacking...", ACCENT))
+            kind, dl_path = got
+            self._ui(lambda k=kind: self.set_state(
+                f"Updating to {info['version']}",
+                "Unpacking..." if k == "zip" else "Getting it ready...",
+                ACCENT))
             new_exe = stage_update_patiently(
-                zip_path, os.path.join(UPDATE_DIR, "new"),
+                dl_path, os.path.join(UPDATE_DIR, "new"),
                 on_wait=lambda n: self._ui(lambda: self.set_state(
                     f"Updating to {info['version']}",
-                    "Waiting for Windows to check the download...", ACCENT)))
+                    "Waiting for Windows to check the download...", ACCENT)),
+                stage=stage_exe_update if kind == "exe" else None)
             try:
-                os.remove(zip_path)
+                os.remove(dl_path)
             except OSError:
                 pass
             if not new_exe:
@@ -6386,6 +6489,15 @@ class GlassMacro(ctk.CTk):
 
         def tidy():
             time.sleep(20)
+            # reopened by an older hand-over, this app may be standing in
+            # the staging folder itself - step out, or it can't be deleted
+            here = os.path.dirname(os.path.abspath(sys.executable))
+            try:
+                if os.path.abspath(os.getcwd()).lower().startswith(
+                        os.path.abspath(UPDATE_DIR).lower()):
+                    os.chdir(here)
+            except OSError:
+                pass
             shutil.rmtree(os.path.join(UPDATE_DIR, "new"), ignore_errors=True)
             shutil.rmtree(os.path.join(
                 os.path.dirname(os.path.abspath(sys.executable)),
@@ -7208,10 +7320,22 @@ class GlassMacro(ctk.CTk):
             g["step"] = 2
         elif text.startswith("  got GRENADE LAUNCHER"):
             g["done"].add(2)
+            self._guide_clear_bad()
         elif text.startswith("hover the FIRST loadout"):
             g["step"] = 3
         elif text.startswith("  got the FIRST loadout"):
             g["done"].add(3)
+            self._guide_clear_bad()
+        elif self._setup_active and text.startswith(
+                "NOTE: that was the same spot as"):
+            # a press on a tile that is already saved: that step again
+            step = 2 if g["step"] <= 2 else 3
+            g.update(step=step, t0=0.0, bad=step)
+            self._guide_status(
+                "That was the same spot again · hover "
+                + ("the Grenade Launcher" if step == 2 else
+                   "the first loadout slot at the top")
+                + f" and press {self.keys['setup']}.", RED)
         elif text.startswith("NOTE: those two points are almost"):
             g.update(step=2, done={1}, t0=0.0, bad=2)
             self._guide_status("That was the same spot as Random · redo "
@@ -7249,6 +7373,15 @@ class GlassMacro(ctk.CTk):
 
     def _guide_status(self, text, colour):
         self.lbl_guide.configure(text=text, text_color=colour)
+
+    def _guide_clear_bad(self):
+        """A good press after a same-spot one: the red goes, the usual
+        'Esc cancels' line comes back (the tick writes it while t0 is set)."""
+        g = self._guide
+        if g.get("bad"):
+            g["bad"] = 0
+            g["t0"] = g.get("t0") or time.time()
+            self._guide_status("Esc cancels · take your time", SUBTLE)
 
     def _paint_guide(self):
         g = self._guide
@@ -7518,14 +7651,30 @@ class GlassMacro(ctk.CTk):
                     return
                 if ev.name != self.keys["setup"].lower():
                     continue
-                spots.append(cursor_pos())
+                p = cursor_pos()
+                # the three spots are three different tiles: a press on one
+                # already saved is asked for again, never saved - a setup
+                # with the launcher on Random's spot can't run at all
+                same = [i for i, q in enumerate(spots)
+                        if max(abs(p[0] - q[0]), abs(p[1] - q[1])) < SAME_SPOT]
+                if same:
+                    self._ui(lambda a=WANT[same[0]], b=WANT[len(spots)]:
+                             self.log(f"NOTE: that was the same spot as {a} "
+                                      f"- hover {b} and press "
+                                      f"{self.keys['setup']}"))
+                    wait_key_release(self.keys["setup"])
+                    time.sleep(0.1)
+                    continue
+                spots.append(p)
                 n = len(spots)
                 self._ui(lambda n=n, p=spots[-1]: self.log(
                     f"  got {WANT[n - 1]} at {p}"))
                 if n < len(WANT):
                     self._ui(lambda n=n: self.log(
                         f"hover {WANT[n]} and press {self.keys['setup']}"))
-                time.sleep(0.3)
+                # a held key repeats by itself: only a NEW press is the next spot
+                wait_key_release(self.keys["setup"])
+                time.sleep(0.1)
 
             if len(spots) < 3:
                 self._ui(lambda: self.log("timed out - nothing saved"))
@@ -7619,7 +7768,9 @@ class GlassMacro(ctk.CTk):
                 if k < len(WANT):
                     self._ui(lambda k=k: self.log(
                         f"now hover {WANT[k]}, {self.keys['setup']}"))
-                time.sleep(0.3)
+                # a held key repeats by itself: only a NEW press is the next spot
+                wait_key_release(self.keys["setup"])
+                time.sleep(0.1)
 
             if len(spots) < 3:
                 self._ui(lambda: self.log("timed out - nothing saved"))
@@ -8313,25 +8464,31 @@ class GlassMacro(ctk.CTk):
                 "  cannot check the launcher - recalibrate to enable that"))
         else:
             score, real = verify_launcher(self.cal, (gx, gy), self.threshold())
+            if real is None and self.cal.get("tab_offset"):
+                # not where it was taught. FIRST make sure the weapons tab is
+                # showing: Random looks identical in all four tabs, so click
+                # the primary slot and look again. Hunting the grid before
+                # this let a look-alike on ANOTHER tab pass for the launcher -
+                # a player got stuck clicking Subspace Tripmine (a utility,
+                # banned in FFA) over and over (GitHub issue #3).
+                tx = pos[0] + self.cal["tab_offset"][0]
+                ty = pos[1] + self.cal["tab_offset"][1]
+                self._ui(lambda s=score: self.log(
+                    f"  launcher not in its spot (match {s:.2f}) - "
+                    f"switching to the weapons tab"))
+                click(tx, ty, settle=0.7)
+                score, real = verify_launcher(self.cal, (gx, gy),
+                                              self.threshold())
             if real is None:
-                # not where it was taught - the roster may have changed, so
-                # look across the whole grid before giving up on the tab
+                # on the weapons tab and still not there: the roster may have
+                # changed, so look across the whole grid - with a firmer
+                # match than one spot needs
                 gscore, greal = find_launcher_in_grid(
-                    self.cal, pos, self.threshold())
+                    self.cal, pos, max(self.threshold(), GRID_MIN))
                 if greal:
                     self._ui(lambda g=greal, s=gscore: self.log(
                         f"  launcher has MOVED - found at {g} (match {s:.2f})"))
                     score, real = gscore, greal
-            if real is None and self.cal.get("tab_offset"):
-                # wrong TAB, not a wrong position: Random looks identical in all
-                # four, so click the primary slot and look again
-                tx = pos[0] + self.cal["tab_offset"][0]
-                ty = pos[1] + self.cal["tab_offset"][1]
-                self._ui(lambda s=score: self.log(
-                    f"  not the weapons tab (match {s:.2f}) - switching to it"))
-                click(tx, ty, settle=0.7)
-                score, real = verify_launcher(self.cal, (gx, gy),
-                                              self.threshold())
             if real is None:
                 self._ui(lambda s=score: self.log(
                     f"  NOT the launcher there (match {s:.2f}) - not clicking"))
