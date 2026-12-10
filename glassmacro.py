@@ -12,8 +12,10 @@ that a new round started, so no separate match-end detection is needed: picker
 up means choose a loadout, picker down means hold jump, which respawns you and
 skips end screens.
 """
+import colorsys
 import ctypes
 import ctypes.wintypes as wintypes
+import difflib
 import json
 import math
 import os
@@ -25,6 +27,7 @@ import sys
 import subprocess
 import threading
 import time
+import unicodedata
 
 import cv2
 import numpy as np
@@ -35,7 +38,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 import keyboard
 
-APP_NAME, APP_VER = "GlassMacro", "1.2.2"
+APP_NAME, APP_VER = "GlassMacro", "1.3.0"
 
 # Calibration lives in AppData, never beside the exe: a PyInstaller onefile
 # build unpacks to a temp folder that is deleted on exit, so anything saved
@@ -88,6 +91,12 @@ STALL_DIR = os.path.join(DATA_DIR, "stalls")
 # says nothing about WHAT - so take a picture instead of a number.
 STALL_AFTER = 300.0        # 5 minutes with nothing recognised
 STALL_EVERY = 900.0        # then one more every 15
+# Quiet that long, the AI checks the match is even running: an EMPTY server
+# waits for players with its clock stuck (3:12-3:13 on 3 of the 6 real stall
+# shots) and nothing ever happens there.
+STUCK_LOOK_EVERY = 60.0    # read the match clock this often while quiet
+STUCK_SAME_READS = 3       # the same time this many reads running (2 min)
+STUCK_NO_CLOCK = 900.0     # or no match clock on screen at all this long
 RUN_CLICK_GAP = 0.6        # a 2nd click on Start/Stop this soon is a double-click, not a new order
 
 # A long stretch with nothing recognised is usually an EMPTY server - alive,
@@ -145,7 +154,19 @@ def save_cal(cal):
     with io.open(CAL_PATH, "w", encoding="utf-8") as fh:
         json.dump({k: v for k, v in cal.items() if not k.startswith("_")},
                   fh, indent=2)
-RELAUNCH_WAIT = 45.0        # seconds to let Roblox start and load in
+RELAUNCH_WAIT = 120.0       # at most this long for a restarted Roblox to
+                            # load - it goes on the moment the hub shows
+RECONNECT_WAIT = 60.0       # the same after clicking Reconnect
+RELOAD_LEAST = 5.0          # never look sooner: the old window may linger
+LOAD_SETTLE = 1.5           # the hub just showed - let its menus appear
+# Start pressed with Roblox closed: the new Roblox is what you asked for, so
+# it goes in front once you leave the keys this long (not KEEP_FRONT_IDLE's
+# minute), at most this often. 7 Dec: Rivals loaded but wasn't the window in
+# front, and the macro waited in silence for a hub it never looked at.
+START_FRONT_IDLE = 2.0
+START_FRONT_EVERY = 5.0
+START_AWAY_TELL = 10.0      # Roblox not in front this long: say so in the log
+LOAD_SLOW = 30.0            # in front this long with no hub: say so (+ picture)
 # How long to watch for the weapon picker before deciding this is the main
 # lobby. This is a GUESS, and a weak one: an FFA intermission looks exactly the
 # same - in the game, waiting, no picker - so a short window makes the macro
@@ -180,6 +201,12 @@ POST_MATCH_QUIET = 60.0
 # Clicking through the menu is not the same as landing in a match - it can end
 # up spectating, with a "Join this game!" prompt and no picker.
 REJOIN_CONFIRM = 10.0
+# Spectate's Join this game: the picker takes a few seconds after the click.
+# It used to click Join three times in four seconds and still keep the first
+# 10 s deadline - the picker came up just after it, so it walked the menu
+# again while already in the match (6 of 13 failed joins in a real log).
+JOIN_RECLICK_GAP = 4.0      # never click Join again sooner than this
+JOIN_PICKER_WAIT = 8.0      # after a Join click, wait at least this long
 REJOIN_TRIES = 3
 
 # Everything below was worked out on a real setup and is shipped so nobody else
@@ -210,6 +237,11 @@ def default_ffa_path():
 GRAB = 110              # px captured around the cursor during calibration
 SETTLE = 0.45           # the menu animates in; clicking instantly misses
 BETWEEN_CLICKS = 0.55
+# Between the Random clicks only. Each one swaps the picker to the next slot's
+# tab, and the click after it has to land on the NEW tab. Was BETWEEN_CLICKS
+# (about 0.8 s a click with everything else); 1.3.0 tightened it on request.
+# If a Random ever lands on the old tab, put this back to 0.55.
+RANDOM_GAP = 0.30
 # Only long enough to stop it fighting the menu while that animates. It used
 # to be 8s, which meant dying part way through choosing left the macro idle
 # for the rest of the countdown while the picker sat open waiting. Against
@@ -324,11 +356,19 @@ def move_to(x, y, tries=60):
     return abs(p.x - int(x)) <= 3 and abs(p.y - int(y)) <= 3
 
 
-def click(x, y, settle=0.05):
-    """Move there for real, then press. False if the cursor never arrived."""
+def click(x, y, settle=0.05, move_settle=None):
+    """Move there for real, then press. False if the cursor never arrived.
+
+    move_settle overrides MOVE_SETTLE for a press where the cursor is already
+    sitting on the spot (nothing moved, so there is nothing for Roblox to catch
+    up on; nudge_in_place still makes it look again)."""
     if not move_to(x, y):
-        return False
-    time.sleep(MOVE_SETTLE)
+        # the real mouse got bumped on the way: one more go before giving up
+        time.sleep(0.1)
+        if not move_to(x, y):
+            return False
+    time.sleep(MOVE_SETTLE if move_settle is None else move_settle)
+    nudge_in_place()
     for flags in (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP):
         _send(INPUT(type=INPUT_MOUSE,
                     u=_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=0,
@@ -339,26 +379,49 @@ def click(x, y, settle=0.05):
     return True
 
 
+def nudge_in_place():
+    """One pixel over and straight back, just before a press.
+
+    Roblox only re-reads what is under its cursor when the mouse MOVES. A
+    menu that animated in under a cursor that had already stopped (the
+    picker opening where the last pick left the mouse, the next tab sliding
+    in) could take the press as if it landed on what was there a moment
+    before. A fresh move right before the press makes it look again. One
+    pixel is below anything pointer acceleration changes, so it ends where
+    it started.
+    """
+    _move_rel(1, 0)
+    time.sleep(0.015)
+    _move_rel(-1, 0)
+    time.sleep(0.03)
+
+
 MOUSEEVENTF_WHEEL = 0x0800
 
 
-def scroll_down_for(x, y, seconds):
+def scroll_down_for(x, y, seconds, stop=None):
     """Hold the wheel down at x,y for a while, to reach the bottom of a list.
 
     Counting notches meant the click position only worked if the list happened
     to land exactly where it was when the spot was taught. Scrolling to the END
     instead makes the bottom of the list the reference, which is the same every
     time no matter where the list started.
+
+    stop() is asked between notches: Stop (F2) ends the scroll at once
+    instead of after the whole few seconds. False if it was stopped.
     """
     move_to(x, y)
     time.sleep(0.15)
     end = time.time() + max(0.0, float(seconds))
     while time.time() < end:
+        if stop is not None and stop():
+            return False
         _send(INPUT(type=INPUT_MOUSE,
                     u=_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=-120,
                                            dwFlags=MOUSEEVENTF_WHEEL, time=0,
                                            dwExtraInfo=None))))
         time.sleep(0.05)
+    return True
 
 
 def click_here():
@@ -386,6 +449,137 @@ def tap_key(scan):
 
 def tap_space():
     tap_key(SCAN_SPACE)
+
+
+# ---- 1.3 chat. Off-switch and both messages are on the Misc page. Typed
+# like a person would: "/" opens the chat bar, the letters are real key
+# presses (scancodes, so Roblox turns them into text), Enter sends.
+SCAN_SLASH, SCAN_ENTER, SCAN_LSHIFT = 0x35, 0x1C, 0x2A
+KEYEVENTF_UNICODE = 0x0004
+CHAT_MAX = 200             # Roblox cuts a chat message off here
+CHAT_OPEN_WAIT = 0.35      # the chat bar takes a moment to take the keyboard
+CHAT_SEND_WAIT = 0.5       # typed, then Enter half a second later
+CHAT_EMOJI_WAIT = 0.4      # ":sob" pops up Roblox's emoji list: the 1st Enter
+                           # picks the emoji, the 2nd (this much later) sends
+CHAT_TYPE_GAP = 0.03       # between letters
+CHAT_AFTER_PICK = 1.2      # the weapon picker animates away first
+# the message ends in an emoji code like :sob (with no closing colon - Roblox
+# turns ":sob:" into the emoji by itself, ":sob" waits for an Enter)
+EMOJI_TAIL = re.compile(r"(?:^|\s):[A-Za-z0-9_+\-]+$")
+
+
+def chat_defaults():
+    return {"on": True, "start": "",
+            "rejoin": "glass wrap so hard :sob"}
+
+
+# what the boxes said before 1.3.0. Still saved word for word = never changed
+# by the player, so it moves to the new default ("macro is yes" is gone).
+OLD_CHAT_DEFAULTS = {"start": "macro is yes", "rejoin": "glass so hard :sob"}
+
+
+def clean_chat(text):
+    """One line, no outside spaces, at most CHAT_MAX letters. A line break
+    would be an Enter half way through, sending half the message."""
+    text = " ".join(str(text or "").split())
+    return text[:CHAT_MAX].rstrip()
+
+
+def chat_steps(text):
+    """What typing `text` takes, as data the tests can read: ("key", scan),
+    ("type", text) and ("wait", seconds). Empty text is nothing at all."""
+    text = clean_chat(text)
+    if not text:
+        return []
+    steps = [("key", SCAN_SLASH), ("wait", CHAT_OPEN_WAIT), ("type", text),
+             ("wait", CHAT_SEND_WAIT), ("key", SCAN_ENTER)]
+    if EMOJI_TAIL.search(text):
+        steps += [("wait", CHAT_EMOJI_WAIT), ("key", SCAN_ENTER)]
+    return steps
+
+
+def _key_event(vk=0, scan=0, flags=0):
+    _send(INPUT(type=INPUT_KEYBOARD,
+                u=_UNION(ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags,
+                                       time=0, dwExtraInfo=None))))
+
+
+def _vk_scan(ch):
+    """VkKeyScanW: the key (low byte) and Shift/Ctrl/Alt (high byte) that
+    type `ch` on this layout, or -1. It returns a SHORT, so the return type
+    must say so - read as an int, the upper bits are garbage."""
+    f = _user32.VkKeyScanW
+    f.restype, f.argtypes = ctypes.c_short, [ctypes.c_wchar]
+    return int(f(ch))
+
+
+def caps_lock_on():
+    """Caps Lock is switched on (its light is lit)."""
+    try:
+        return bool(_user32.GetKeyState(0x14) & 1)        # VK_CAPITAL
+    except Exception:
+        return False
+
+
+def type_char(ch):
+    for ev in char_keys(ch, caps_lock_on()):
+        _key_event(*ev)
+        time.sleep(0.01)
+
+
+def char_keys(ch, caps=False):
+    """How to type one character on this PC's keyboard layout: a list of
+    (vk, scan, flags) key events. A key on the layout is pressed as its
+    scancode (with Shift when it needs it); anything else, like an emoji
+    pasted in, goes as a Unicode character. caps: Caps Lock is on, which
+    flips a letter key's case - so a letter takes Shift the other way round
+    (with it on, the message came out "GLASS WRAP SO HARD")."""
+    r = _vk_scan(ch) if len(ch) == 1 and ord(ch) < 0x10000 else -1
+    if r != -1 and not (r >> 8) & 0x06:                   # no Ctrl / Alt
+        scan = _user32.MapVirtualKeyW(r & 0xFF, 0)        # VK -> scancode
+        if scan:
+            shift = (r >> 8) & 0x01
+            if caps and ch.isalpha():
+                shift ^= 1
+            ev = [(0, scan, KEYEVENTF_SCANCODE),
+                  (0, scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)]
+            if shift:
+                ev = ([(0, SCAN_LSHIFT, KEYEVENTF_SCANCODE)] + ev
+                      + [(0, SCAN_LSHIFT, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)])
+            return ev
+    units = ch.encode("utf-16-le")
+    ev = []
+    for i in range(0, len(units), 2):
+        u = int.from_bytes(units[i:i + 2], "little")
+        ev += [(0, u, KEYEVENTF_UNICODE),
+               (0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]
+    return ev
+
+
+def send_chat(text, still_ok, sleep=time.sleep, key=None, char=None):
+    """Say `text` in Roblox chat. `still_ok()` is asked before every step
+    and every letter - the moment Roblox isn't in front (or the run was
+    stopped) it gives up, and never presses Enter on a half message or in
+    another window. True if the whole message went out."""
+    key = key or tap_key
+    char = char or type_char
+    steps = chat_steps(text)
+    if not steps:
+        return False
+    for step in steps:
+        if not still_ok():
+            return False
+        if step[0] == "key":
+            key(step[1])
+        elif step[0] == "wait":
+            sleep(step[1])
+        else:
+            for c in step[1]:
+                if not still_ok():
+                    return False
+                char(c)
+                sleep(CHAT_TYPE_GAP)
+    return True
 
 
 def roblox_hwnd():
@@ -488,6 +682,12 @@ FULLSCREEN_TRIES = 2
 # The menus re-lay out for the new size after the switch; clicking the join
 # path straight away would aim at where things were a moment ago.
 FULLSCREEN_SETTLE = 1.5
+# Start pressed with Roblox closed: F11 goes in as soon as the new window is
+# up. Long enough for ONE press (after FULLSCREEN_PATIENCE) and as long again
+# to see it take. If Roblox ignored it that early, the try is handed back and
+# the normal F11 before the join has its full budget.
+START_FULLSCREEN_WAIT = 2 * FULLSCREEN_PATIENCE
+START_FRONT_WAIT = 5.0      # at most this long for the new window to be in front
 
 
 def screen_size():
@@ -631,6 +831,226 @@ def display_scaling():
         return SUPPORTED_SCALING
 
 
+# ---- auto detect preset (Settings) ----
+ASPECTS = ((16, 9), (16, 10), (21, 9), (3, 2), (4, 3), (5, 4), (32, 9))
+
+
+def aspect_name(sw, sh):
+    """'16:9', '16:10', '21:9'... the nearest common shape within 4%, else
+    the plain ratio ('1.85:1'). 3440x1440 and 2560x1080 both read 21:9."""
+    if sw <= 0 or sh <= 0:
+        return "?"
+    r = sw / sh
+    w, h = min(ASPECTS, key=lambda a: abs(a[0] / a[1] - r))
+    if abs(w / h - r) <= r * 0.04:
+        return f"{w}:{h}"
+    return f"{r:.2f}:1"
+
+
+def same_layout(was, now):
+    """A setup's saved layout_tag still matches this one (within 2%)."""
+    if not (isinstance(was, list) and len(was) == 2 and was[1]):
+        return True                       # nothing saved to compare against
+    return (abs(was[0] - now[0]) <= now[0] * 0.02
+            and abs(was[1] - now[1]) <= now[1] * 0.02)
+
+
+# The creator's own screen: 1920x1080 at 100% (and anything that lays Rivals
+# out the same, like 4K at 200%). The built-in way into FFA is the creator's
+# own three clicks, taught there.
+CREATOR_LAYOUT = [1920, 1080]
+OWNER_LINE = "Same screen and scale as GlassMacro's owner"
+OWNER_EMOJI = "\U0001F911"    # drawn as a colour picture where Tk would go grey
+
+
+def creator_screen(sw, sh, pct):
+    """This screen lays Rivals out exactly like the creator's."""
+    return same_layout(CREATOR_LAYOUT, layout_tag(sw, sh, pct))
+
+
+def owner_route(path, sw, sh):
+    """A taught way back that IS the owner's three clicks (the built-in route
+    was made from them) - on the owner's own PC, for one."""
+    if not (isinstance(path, list) and len(path) == 3) or sh <= 0:
+        return False
+    vw = sw * VIRT_H / sh
+    try:
+        return all(abs(p[0] - fx * vw) <= 4 and abs(p[1] - fy * VIRT_H) <= 4
+                   for p, (fx, fy) in zip(path, DEFAULT_FFA_FRAC))
+    except (TypeError, IndexError):
+        return False
+
+
+def preset_misfits(sw, sh, cal):
+    """What the Apply part of the button clears: a way back taught on a screen
+    of another SHAPE (its spots are off across; the menus are centred). The
+    run already ignores it there - this makes it official, so the Way back page
+    says "Built in" too. [] when nothing needs clearing."""
+    cal = cal or {}
+    was = cal.get("layout")
+    wide = int(round(sw * VIRT_H / sh)) if sh > 0 else 0
+    if (cal.get("ffa_path") and isinstance(was, list) and len(was) == 2
+            and was[0] and abs(was[0] - wide) > wide * 0.02):
+        return ["ffa_path"]
+    return []
+
+
+def detect_preset(sw, sh, pct, cal=None, ai=False):
+    """What the Auto detect preset button reports, as rows of
+    (key, ok, title, note): ok is True, False (needs fixing) or None (not
+    done yet). The macro already follows the screen it finds; this says
+    whether everything it was taught still fits. ai: Windows text recognition
+    is there, so the AI sets up (and redoes) the weapons by itself."""
+    rows = []
+    shape = aspect_name(sw, sh)
+    if screen_supported(sw, sh):
+        rows.append(("screen", True, "Screen",
+                     f"{sw}×{sh} · {shape} · supported"))
+    else:
+        rows.append(("screen", False, "Screen",
+                     f"{sw}×{sh} · {shape} · made for 16:9, "
+                     f"16:10 and 21:9, so clicks may miss"))
+    most = best_scaling(sh)
+    if scaling_supported(sh, pct):
+        rows.append(("scaling", True, "Windows scaling",
+                     f"{pct}% · anything up to {most}% works here"))
+    else:
+        rows.append(("scaling", False, "Windows scaling",
+                     f"{pct}% · too much, set {most}% or less"))
+    now = layout_tag(sw, sh, pct)
+    usable = bool(cal and cal.get("tab_offset"))
+    if not usable and ai:
+        rows.append(("weapons", True, "Weapon setup",
+                     "The AI reads your weapon picker the first time it "
+                     "opens"))
+    elif not cal:
+        rows.append(("weapons", None, "Weapon setup",
+                     "Not done yet · three hovers, about 30 seconds"))
+    elif same_layout(cal.get("layout"), now):
+        rows.append(("weapons", True, "Weapon setup",
+                     "Made on this screen and scaling"))
+    elif ai:
+        rows.append(("weapons", True, "Weapon setup",
+                     "Made on another screen · the AI reads the picker "
+                     "again when you press Start"))
+    else:
+        rows.append(("weapons", False, "Weapon setup",
+                     "Made on another screen or scaling · redo it"))
+    route = ("the owner's own route, made on this same screen"
+             if creator_screen(sw, sh, pct) else
+             "the owner's own route, fitted to this screen")
+    if ai:
+        route += " · the AI reads Free For All"
+    taught = (cal or {}).get("ffa_path")
+    if not taught or owner_route(taught, sw, sh):
+        rows.append(("wayback", True, "Way back", "Built in · " + route))
+    elif preset_misfits(sw, sh, cal):
+        rows.append(("wayback", True, "Way back",
+                     "Taught on another screen shape · using the "
+                     "built-in one"))
+    else:
+        rows.append(("wayback", True, "Way back", "Taught on this PC"))
+    return rows
+
+
+def preset_summary(sw, sh, pct, rows):
+    """One line for the button's card: 'Ready · 1920×1080 · 100% · 16:9',
+    or how many things want fixing."""
+    head = f"{sw}×{sh} · {pct}% · {aspect_name(sw, sh)}"
+    bad = [r for r in rows if r[1] is False]
+    todo = [r for r in rows if r[1] is None]
+    if bad:
+        n = len(bad)
+        return f"{head} · {n} thing{'s' if n > 1 else ''} to fix", False
+    if todo:
+        return f"{head} · set up your weapons next", None
+    if creator_screen(sw, sh, pct):
+        return f"{head} · all good · {OWNER_LINE} {OWNER_EMOJI}", True
+    return f"{head} · all good", True
+
+def emoji_image(ch, size):
+    """A colour emoji as a cropped PIL picture, drawn with Segoe UI Emoji.
+    Tk draws emoji flat and grey; a picture keeps the colour. None if the
+    font is missing."""
+    try:
+        from PIL import ImageFont
+        font = ImageFont.truetype(os.path.join(
+            os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "seguiemj.ttf"),
+            size)
+        img = Image.new("RGBA", (size * 2, size * 2), (0, 0, 0, 0))
+        ImageDraw.Draw(img).text((size // 4, size // 4), ch, font=font,
+                                 embedded_color=True)
+        box = img.getbbox()
+        return img.crop(box) if box else None
+    except Exception:
+        return None
+
+
+class BracketBar(tk.Canvas):
+    """A long, square, boxed button with a bracket on each corner - for the
+    one thing on a page that matters most. A canvas, because no CustomTkinter
+    button draws corner marks. Colours are read each time it draws, so it
+    follows the theme."""
+
+    def __init__(self, parent, text, command, px, font, image=None,
+                 height=48):
+        super().__init__(parent, height=px(height), bg=CARD, bd=0,
+                         highlightthickness=0, cursor="hand2")
+        self._px, self._image = px, image
+        self._font = tkfont.Font(root=self, font=font)
+        self.command, self.text = command, text
+        self.enabled, self.hover = True, False
+        self.bind("<Configure>", lambda _e: self.draw())
+        self.bind("<Enter>", lambda _e: self._hovered(True))
+        self.bind("<Leave>", lambda _e: self._hovered(False))
+        self.bind("<ButtonRelease-1>", self._released)
+
+    def set(self, text=None, enabled=None):
+        if text is not None:
+            self.text = text
+        if enabled is not None:
+            self.enabled = enabled
+            self.configure(cursor="hand2" if enabled else "watch")
+        self.draw()
+
+    def _hovered(self, on):
+        self.hover = on
+        self.draw()
+
+    def _released(self, e):
+        # a press dragged off the bar before letting go is not a click
+        if (self.enabled and 0 <= e.x < self.winfo_width()
+                and 0 <= e.y < self.winfo_height()):
+            self.command()
+
+    def draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 8 or h < 8:
+            return
+        p, lit = self._px, self.hover and self.enabled
+        m = p(4)                          # the box sits inside the brackets
+        self.create_rectangle(
+            m, m, w - m - 1, h - m - 1, width=1, tags="box",
+            fill=blend(CARD, ACCENT, 0.22 if lit else 0.13),
+            outline=blend(CARD, ACCENT, 0.55 if lit else 0.32))
+        arm, t = p(9), p(2)
+        o = t / 2                         # keep the whole stroke on the canvas
+        col = (ACCENT_SOFT if lit else ACCENT) if self.enabled else MUTED
+        for cx, cy, dx, dy in ((o, o, 1, 1), (w - o, o, -1, 1),
+                               (o, h - o, 1, -1), (w - o, h - o, -1, -1)):
+            self.create_line(cx, cy + dy * arm, cx, cy, cx + dx * arm, cy,
+                             fill=col, width=t, joinstyle="miter",
+                             tags="bracket")
+        iw = self._image.width() if self._image is not None else 0
+        gap = p(10) if iw else 0
+        x = (w - (iw + gap + self._font.measure(self.text))) / 2
+        if iw:
+            self.create_image(x, h / 2, image=self._image, anchor="w")
+        self.create_text(x + iw + gap, h / 2, text=self.text, anchor="w",
+                         font=self._font, tags="label",
+                         fill=TEXT if self.enabled else SUBTLE)
+
 def roblox_fullscreen(h):
     """True if the Roblox window covers the whole screen, None if unreadable.
 
@@ -761,6 +1181,518 @@ GRID_RIGHT, GRID_DOWN, GRID_UP, GRID_LEFT = 820, 620, 90, 90
 # threshold has been turned down. The real launcher scores 0.91-0.92 there; a
 # wrong tile once passed at 0.71 (2026-09-28) and got clicked.
 GRID_MIN = 0.80
+
+
+# A fresh weapon setup is checked against the screenshot it was taken from.
+# Measured on 40 real pick screenshots (2026-12-04): a real tile's 110px crop
+# has a contrast (grey std) of 44-65, plain background 2-3; the Random tile's
+# best look-alike elsewhere on screen scored at most 0.65, the launcher's
+# best look-alike in the grid 0.78.
+SETUP_PLAIN = 12.0
+
+
+def _runner_up(img, tpl, own):
+    """Best match of tpl in img away from its own spot (own = top-left)."""
+    th, tw = tpl.shape[:2]
+    if img.shape[0] < th or img.shape[1] < tw:
+        return 0.0
+    res = cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED)
+    x, y = own
+    res[max(0, y - th // 2):max(0, y + th // 2 + 1),
+        max(0, x - tw // 2):max(0, x + tw // 2 + 1)] = -1.0
+    return float(res.max())
+
+
+def setup_notes(shot, spots, threshold, growth=1.0):
+    """What could make a fresh weapon setup miss: [(why, toast)]. The
+    worker logs each why as "NOTE: setup check: <why>".
+
+    Plain spots (background, not a tile), a Random tile something else on
+    screen also passes for, a launcher a neighbouring weapon also passes for,
+    and a loadout slot that isn't above the grid. Empty when it looks fine.
+    """
+    (rx, ry), (gx, gy), (tx, ty) = spots
+    h, w = shot.shape[:2]
+
+    def crop(x, y):
+        x0, y0 = max(0, x - GRAB // 2), max(0, y - GRAB // 2)
+        return shot[y0:min(h, y0 + GRAB), x0:min(w, x0 + GRAB)], (x0, y0)
+
+    rt, r_at = crop(rx, ry)
+    gt, g_at = crop(gx, gy)
+    notes = []
+    for name, tpl in (("Random", rt), ("Grenade Launcher", gt)):
+        if tpl.size and float(tpl.std()) < SETUP_PLAIN:
+            notes.append((f"the {name} spot is mostly "
+                          f"plain - hover the middle of the {name} tile and "
+                          f"redo setup",
+                          f"The {name} spot looks empty \u00b7 redo setup"))
+    if not notes:
+        score = _runner_up(shot, rt, r_at)
+        if score >= threshold:
+            notes.append((f"something else on screen "
+                          f"looks like the Random tile (match {score:.2f}) - "
+                          f"redo setup with the weapon picker open",
+                          "Random has a look-alike \u00b7 redo setup"))
+        x0, y0 = max(0, rx - int(GRID_LEFT * growth)), max(0, ry - int(
+            GRID_UP * growth))
+        win = shot[y0:min(h, ry + int(GRID_DOWN * growth)),
+                   x0:min(w, rx + int(GRID_RIGHT * growth))]
+        score = _runner_up(win, gt, (g_at[0] - x0, g_at[1] - y0))
+        if score >= GRID_MIN:
+            notes.append((f"another weapon looks like the "
+                          f"Grenade Launcher (match {score:.2f}) - hover the "
+                          f"middle of its picture and redo setup",
+                          "The launcher has a look-alike \u00b7 redo setup"))
+    if ty > ry - SAME_SPOT:
+        notes.append(("the loadout slot should be the "
+                      "first slot ABOVE the weapon grid - redo setup",
+                      "The loadout slot is in the wrong place \u00b7 redo "
+                      "setup"))
+    return notes
+
+
+# ----------------------------------------------------------- auto setup ---
+# Auto setup READS the weapon picker instead of being shown it. Windows' own
+# text recognition (part of Windows 10/11 - nothing to download) finds the
+# names "Random" and "Grenade Launcher" printed under their tiles, and a
+# built-in picture of the Random tile pins the exact spot. Going by the NAME
+# is what makes it work with any launcher skin: a skin changes the picture,
+# never the name. Measured on real pickers at 1920x1080 / 100% (scale 1.0);
+# every distance grows with the UI. Tested (2026-12-04) on real pickers at
+# 1280x720, 1536x864 and 1920x1080, 40 real pick screenshots, 67 screens that
+# are not a picker, and the 1080 picker remade at 12 other sizes and UI
+# scales plus darker, brighter, blurred and noisy.
+AUTO_LABEL_W = 105.0          # width of the word "Random" under its tile
+# A "random" narrower than this share of AUTO_LABEL_W is somebody's chat, not
+# the tile's name: real names read 105-110px wide, chat ~50. Chat saying
+# "random" used to count as an open picker - the AI stopped jumping and told
+# you to set up by hand.
+AUTO_LABEL_MIN = 0.7
+AUTO_PITCH = 158.0            # one tile to the next, across or down
+AUTO_LABEL_UP = 52.0          # a tile's click spot is this far above its name
+AUTO_SLOT = (158.0, -146.0)   # the first loadout slot, from Random
+AUTO_SLOT_BOX = 96.0          # that slot's white outline, edge to edge
+# "white enough to be a name". The names on yellow tiles only read once the
+# picture is cut down to white text; the lower pass catches small screens and
+# dark maps, and the last one only runs when the first two missed something.
+AUTO_PASSES = (170, 140)
+AUTO_LAST_PASS = 115
+AUTO_RANDOM_REF = resource("auto_random.png")
+AUTO_SHOT_PATH = os.path.join(DATA_DIR, "auto_setup.png")
+_AUTO = {}
+
+
+def ocr_engine():
+    """Windows' text recognition, or None. English when this PC has it -
+    the names it reads are English when Roblox is - else the user's own
+    language. An engine for Russian, say, read "Random" with Cyrillic
+    look-alike letters."""
+    if "eng" not in _AUTO:
+        eng = None
+        try:
+            from winrt.windows.media.ocr import OcrEngine
+            try:
+                from winrt.windows.globalization import Language
+                for tag in ("en-US", "en-GB", "en"):
+                    lang = Language(tag)
+                    if OcrEngine.is_language_supported(lang):
+                        eng = OcrEngine.try_create_from_language(lang)
+                        if eng is not None:
+                            break
+            except Exception:
+                eng = None
+            if eng is None:
+                eng = OcrEngine.try_create_from_user_profile_languages()
+        except Exception:
+            eng = None
+        _AUTO["eng"] = eng
+    return _AUTO["eng"]
+
+
+def ocr_words(gray):
+    """[(text, x, y, w, h, line)] Windows reads off a greyscale picture."""
+    eng = ocr_engine()
+    if eng is None or not gray.size:
+        return []
+    import asyncio
+    from winrt.windows.graphics.imaging import (BitmapPixelFormat,
+                                                SoftwareBitmap)
+    from winrt.windows.storage.streams import DataWriter
+    h, w = gray.shape[:2]
+    dw = DataWriter()
+    dw.write_bytes(np.ascontiguousarray(gray, dtype=np.uint8).tobytes())
+    bmp = SoftwareBitmap.create_copy_from_buffer(
+        dw.detach_buffer(), BitmapPixelFormat.GRAY8, w, h)
+
+    async def read():
+        return await eng.recognize_async(bmp)
+    out = []
+    for i, line in enumerate(asyncio.run(read()).lines):
+        for word in line.words:
+            r = word.bounding_rect
+            out.append((word.text, r.x, r.y, r.width, r.height, i))
+    return out
+
+
+def white_text(bgr, lim):
+    """Black text on white: only the near-white, colourless pixels kept."""
+    b, g, r = (c.astype(np.int16) for c in cv2.split(bgr))
+    lo = np.minimum(np.minimum(b, g), r)
+    hi = np.maximum(np.maximum(b, g), r)
+    return 255 - ((lo > lim) & (hi - lo < 60)).astype(np.uint8) * 255
+
+
+def read_words(bgr, passes=AUTO_PASSES):
+    """Every word on a screenshot, placed in the 1080-tall picture:
+    [(text, x, y, w, h, (pass, line))]. Read bigger than life - the names
+    are small - but at most 9990px wide, Windows' limit."""
+    h, w = bgr.shape[:2]
+    if h < 2 or w < 2:
+        return []
+    up = max(1.0, min(4.0, 2160.0 / h, 9990.0 / w))
+    k = VIRT_H / h / up
+    words = []
+    for lim in passes:
+        big = cv2.resize(white_text(bgr, lim), None, fx=up, fy=up,
+                         interpolation=cv2.INTER_CUBIC)
+        for t, x, y, ww, hh, line in ocr_words(big):
+            words.append((t, x * k, y * k, ww * k, hh * k, (lim, line)))
+    return words
+
+
+# letters a text reader in another language gives for the Latin ones it saw
+# (Cyrillic and Greek look-alikes, Turkish dotless i)
+_LOOKALIKE = str.maketrans("авекмнорстухіјѕԁӏαβεικνορτυχωı",
+                           "abekmhopctyxijsdlabeiknoptuxwi")
+
+
+def _letters(t):
+    """Just the letters a-z: accents off ("Aléatoire" -> "aleatoire") and
+    look-alike letters turned back into the Latin ones."""
+    t = unicodedata.normalize("NFKD", t.lower()).translate(_LOOKALIKE)
+    return re.sub(r"[^a-z]", "", t)
+
+
+def _like(t, want):
+    a = _letters(t)
+    return difflib.SequenceMatcher(None, a, want).ratio() if a else 0.0
+
+
+# The two names the AI looks for, as Rivals may show them when Roblox
+# translates the game: English first, then Spanish/Portuguese, French,
+# German, Italian, Turkish, Indonesian, Polish, Vietnamese and Dutch.
+# Only the English ones were ever seen on a real screen; the rest are the
+# usual words for them, and a name only counts where the picker's own layout
+# (and the Random picture) agrees.
+RANDOM_WORDS = ("random", "aleatorio", "aleatoire", "zufallig", "casuale",
+                "rastgele", "acak", "losowy", "losowo", "losowa",
+                "ngaunhien", "willekeurig")
+LAUNCHER_WORDS = ("grenade launcher", "lanzagranadas", "lancagranadas",
+                  "lancegrenades", "granatwerfer", "lanciagranate",
+                  "bombaatar", "elbombasiatar", "peluncurgranat",
+                  "granatnik", "sungphongluu", "granaatwerper")
+# the plain grenade - a UTILITY in Rivals, in the same languages. Read on its
+# own it is that item, not a piece of the launcher's name: on the utility tab
+# "Grenade" sat right on its tile and only luck kept it off the grid
+GRENADE_WORDS = ("grenade", "granada", "granata", "granate", "granat",
+                 "granaat", "grenada", "bomba")
+
+
+def random_label(t, width):
+    """The word of RANDOM_WORDS a word read off the screen is, if it's the
+    Random tile's name - as wide as that name is, not a word of chat - else
+    None."""
+    for w in RANDOM_WORDS:
+        if (_like(t, w) >= 0.8 and width
+                >= AUTO_LABEL_MIN * AUTO_LABEL_W * len(w) / len("random")):
+            return w
+    return None
+
+
+def is_random_label(t, width):
+    """A word read off the screen is the Random tile's name: it says Random
+    and is as wide as that name is, not a word of chat."""
+    return random_label(t, width) is not None
+
+
+def _random_ref():
+    if "ref" not in _AUTO:
+        ref = None
+        for path in (AUTO_RANDOM_REF, TEMPLATE_PATH):
+            if ref is None and os.path.exists(path):
+                ref = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+        _AUTO["ref"] = ref
+    return _AUTO["ref"]
+
+
+def match_random_ref(gray, near, s, reach):
+    """The built-in Random picture at sizes around s, near a point (None:
+    anywhere). (score, (x, y) of its click spot, size it matched at)."""
+    ref = _random_ref()
+    best = (0.0, None, s)
+    if ref is None:
+        return best
+    H, W = gray.shape[:2]
+    for k in np.arange(0.85, 1.21, 0.05):
+        sc = s * k
+        tpl = cv2.resize(ref, None, fx=sc, fy=sc, interpolation=(
+            cv2.INTER_AREA if sc < 1 else cv2.INTER_LINEAR))
+        th, tw = tpl.shape
+        if near is None:
+            x0, y0, x1, y1 = 0, 0, W, H
+        else:
+            x0 = int(max(0, near[0] - reach - tw / 2))
+            y0 = int(max(0, near[1] - reach - th / 2))
+            x1 = int(min(W, near[0] + reach + tw / 2))
+            y1 = int(min(H, near[1] + reach + th / 2))
+        win = gray[y0:y1, x0:x1]
+        if win.shape[0] < th or win.shape[1] < tw:
+            continue
+        _, score, _, loc = cv2.minMaxLoc(
+            cv2.matchTemplate(win, tpl, cv2.TM_CCOEFF_NORMED))
+        if score > best[0]:
+            best = (float(score),
+                    (x0 + loc[0] + tw / 2, y0 + loc[1] + th / 2), sc)
+    return best
+
+
+def find_slot_box(gray, guess, s):
+    """The middle of the selected loadout slot's white outline near guess,
+    or None. The brightness bar follows the screen, so dark maps work."""
+    H, W = gray.shape[:2]
+    r = int(70 * s)
+    x0, y0 = max(0, int(guess[0] - r)), max(0, int(guess[1] - r))
+    win = gray[y0:min(H, int(guess[1] + r)), x0:min(W, int(guess[0] + r))]
+    if not win.size:
+        return None
+    lim = max(120.0, min(225.0, float(np.percentile(win, 99.5)) - 20))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(
+        (win > lim).astype(np.uint8))
+    side = AUTO_SLOT_BOX * s
+    best = None
+    for x, y, w, h, area in stats[1:n]:
+        if 0.7 * side < w < 1.3 * side and 0.7 * side < h < 1.3 * side \
+                and area < 0.5 * w * h:      # an outline, not a filled block
+            c = (x0 + x + w / 2, y0 + y + h / 2)
+            d = abs(c[0] - guess[0]) + abs(c[1] - guess[1])
+            if best is None or d < best[1]:
+                best = (c, d)
+    return best[0] if best else None
+
+
+def _find_in(gray, words):
+    out = {"random": None, "launcher": None, "slot": None, "scale": 1.0,
+           "how": {}, "why": [], "short": ""}
+
+    def miss(why, short):
+        out["why"].append(why)
+        out["short"] = out["short"] or short
+
+    # Random: its name says roughly where and how big, its picture pins it
+    best = None
+    for t, x, y, ww, hh, _ in words:
+        word = random_label(t, ww)
+        if word is None:
+            continue
+        # how big the UI is, from how wide its name reads
+        s = max(0.6, min(2.5, ww / (AUTO_LABEL_W * len(word) / 6)))
+        label = (x + ww / 2, y + hh / 2)
+        guess = (label[0], label[1] - AUTO_LABEL_UP * s)
+        score, pt, sc = match_random_ref(gray, guess, s, 40 * s)
+        if word != "random" and score < 0.75:
+            continue          # a name in another language needs the picture
+        cand = ((score, pt, sc, label) if score >= 0.75
+                else (score, guess, s, label))
+        if best is None or cand[0] > best[0]:
+            best = cand
+    if best is None:
+        # no name read: the picture alone, across the screen at UI sizes
+        # from 0.85 to 1.7, held to a higher bar
+        for base in (1.0, 1.4):
+            score, pt, sc = match_random_ref(gray, None, base, 0)
+            if score >= 0.85 and (best is None or score > best[0]):
+                best = (score, pt, sc, None)
+                out["how"]["random"] = f"picture only ({score:.2f})"
+    if best is None:
+        miss("there's no Random tile on screen - open the weapon picker in "
+             "Free For All first", "open the weapon picker first")
+        return out
+    score, pt, s, rlabel = best
+    rx, ry = int(round(pt[0])), int(round(pt[1]))
+    out["random"], out["scale"] = (rx, ry), s
+    out["how"].setdefault("random", f"name + picture ({score:.2f})"
+                          if score >= 0.75 else "name")
+    pitch = AUTO_PITCH * s
+
+    # Grenade Launcher: any readable piece of its name ("Launcher",
+    # "Gr enode", "ncher") says where the WHOLE name is, so its middle - the
+    # tile's middle - comes out right either way
+    lines = {}
+    for t, x, y, ww, hh, key in words:
+        low = _letters(t)
+        if len(low) < 3:
+            continue
+        # the name it is a piece of - in English, or in another language
+        m, full = None, None
+        for name in LAUNCHER_WORDS:
+            mm = difflib.SequenceMatcher(None, low, name).find_longest_match(
+                0, len(low), 0, len(name))
+            if m is None or mm.size > m.size:
+                m, full = mm, name
+        if m.size < 3 or m.size < 0.6 * len(low):
+            continue
+        if m.size < 4 and not ("aunch" in low or "renad" in low):
+            continue
+        cw = ww / len(low)
+        cx = x + (m.a - m.b) * cw + len(full) * cw / 2
+        cy = y + hh / 2
+        plain = max(difflib.SequenceMatcher(None, low, g).ratio()
+                    for g in GRENADE_WORDS) >= 0.85
+        lines.setdefault((key[0], round(cy / (12 * s))), []).append(
+            (cx, cy, m.size, plain))
+    found = []
+    for parts in lines.values():
+        n = sum(p[2] for p in parts)
+        if n < 5:                            # a real chunk of the name
+            continue
+        if all(p[3] for p in parts):
+            continue                         # just "Grenade": the utility
+        cx = sum(p[0] * p[2] for p in parts) / n
+        cy = sum(p[1] * p[2] for p in parts) / n
+        # every name in a row sits at one height, so the click spot is as
+        # far above the launcher's name as Random's is above its own
+        gpt = (cx, cy + (ry - rlabel[1]) if rlabel else
+               cy - AUTO_LABEL_UP * s)
+        col, row = (gpt[0] - rx) / pitch, (gpt[1] - ry) / pitch
+        c, r = round(col), round(row)
+        on_grid = (abs(col - c) < 0.3 and abs(row - r) < 0.3
+                   and 0 <= r <= 6 and 0 <= c <= 4 and (c, r) != (0, 0))
+        found.append((on_grid, n, gpt, c, r))
+    found.sort(key=lambda f: (f[0], f[1]), reverse=True)
+    if found and found[0][0]:
+        _, _, gpt, c, r = found[0]
+        out["launcher"] = (int(round(gpt[0])), int(round(gpt[1])))
+        out["how"]["launcher"] = f"name, column {c + 1} row {r + 1}"
+    elif found:
+        miss("read a Grenade Launcher name, but it isn't on the weapon grid",
+             "the launcher isn't on the grid")
+    else:
+        miss("couldn't read Grenade Launcher - is the primary weapons tab "
+             "showing?", "couldn't read Grenade Launcher")
+
+    # the first loadout slot: a fixed spot above the grid, snapped onto its
+    # white outline when that's there
+    guess = (rx + AUTO_SLOT[0] * s, ry + AUTO_SLOT[1] * s)
+    box = find_slot_box(gray, guess, s)
+    spt = box or guess
+    out["slot"] = (int(round(spt[0])), int(round(spt[1])))
+    out["how"]["slot"] = "white outline" if box else "measured spot"
+    return out
+
+
+PICKER_HINT_REF = 0.80        # the built-in Random picture, anywhere on screen
+
+
+def random_ref_quick(gray):
+    """The built-in Random picture looked for anywhere on a 1080-tall grey
+    screenshot, at half size: 4x quicker than full size (0.15 s, not 0.65)
+    and within 0.02 of its score. Clean pickers 0.90-1.00; nothing else on
+    69 other screens went over 0.77."""
+    half = cv2.resize(gray, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    return match_random_ref(half, None, 0.5, 0)[0]
+
+
+def picker_hint(bgr, gray=None, words=None):
+    """The AI's cheap first look: could a weapon picker be open? One quick
+    read for the word Random, else the built-in Random picture. About 0.4 s,
+    where the full read of a screen with no picker on it took 3-5 s - and the
+    run can't jump or react while it reads. Right on all 109 test screens:
+    every real picker (3 layouts, 40 real pick shots) and nothing else.
+    words: a list that gets the words this read, for find_setup to reuse."""
+    got = read_words(bgr, AUTO_PASSES[:1])
+    if words is not None:
+        words.extend(got)
+    if any(is_random_label(w[0], w[3]) for w in got):
+        return True
+    if gray is None:
+        gray = _virt(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    return random_ref_quick(gray) >= PICKER_HINT_REF
+
+
+def find_setup(bgr, first=None):
+    """Find Random, Grenade Launcher and the first loadout slot on a weapon
+    picker screenshot (BGR, any size). All spots in the 1080-tall picture:
+    {"random", "launcher", "slot": (x, y) or None, "scale", "how": {...},
+    "why": [...], "short": "..."}. first: the words picker_hint already read
+    off this same screenshot (its first pass), so they aren't read twice."""
+    gray = _virt(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    words = (list(first) + read_words(bgr, AUTO_PASSES[1:])
+             if first is not None else read_words(bgr))
+    res = _find_in(gray, words)
+    if res["random"] is None or res["launcher"] is None:
+        more = read_words(bgr, (AUTO_LAST_PASS,))
+        if more:
+            again = _find_in(gray, words + more)
+
+            def got(r):
+                return (r["random"] is not None) + (r["launcher"] is not None)
+            if got(again) > got(res):
+                res = again
+    return res
+
+
+def draw_setup(bgr, res, path):
+    """What auto setup found, ringed on a COPY of the screenshot (1080
+    tall). _virt hands a 1080 screen back as-is, and drawing on that put
+    rings into the pictures the setup then saved."""
+    img = np.array(_virt(bgr), copy=True)
+    for key, colour in (("random", (90, 220, 90)), ("launcher", (80, 80, 255)),
+                        ("slot", (255, 200, 60))):
+        pt = res.get(key)
+        if pt:
+            cv2.circle(img, pt, 16, colour, 3)
+            cv2.putText(img, key, (pt[0] + 20, pt[1] + 6),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, colour, 2)
+    cv2.imwrite(path, img)
+
+
+# ---- 1.3 the AI is the default: Start works with no setup at all. The run
+# reads the weapon picker the first time it opens (two looks that agree, so a
+# menu still sliding in isn't saved), saves the setup and picks at once. It
+# reads it again when the screen changed since the setup, when picks keep
+# failing, or when the saved Random picture stops matching an open picker.
+AI_LOOK_EVERY = 0.4        # between looks while it waits for the first picker
+                           # (0.8 before 1.3's faster first pick; a look at a
+                           # screen with no picker takes ~0.25 s)
+AI_AGREE_PX = 6            # the two looks must agree this closely
+AI_QUICK_GAP = 0.15        # the second look: this long after the first read
+AI_RELEARN_FAILS = 3       # failed picks in a row before it reads again
+AI_RELEARN_GAP = 120.0     # ...but not more often than this
+AI_PEEK_AFTER = 120.0      # no picker matched for this long: look with the AI
+AI_PEEK_EVERY = 20.0       # ...this often
+AI_GLANCE_AFTER = 3.0      # no picker matched for this long: glance for one
+AI_GLANCE_EVERY = 2.0      # ...this often, with the built-in Random picture
+AI_GLANCE_BACKOFF = 20.0   # a glance that was wrong: none for this long
+AI_GIVE_HINT_AFTER = 3     # unreadable pickers before it says set up by hand
+AI_TAB_GAP = 20.0          # at most one "show the weapons tab" click this often
+
+
+def ai_available():
+    """Can this PC run the AI setup (Windows text recognition)?"""
+    return ocr_engine() is not None
+
+
+def setups_agree(a, b, px=AI_AGREE_PX):
+    """Two find_setup results found Random and the launcher in the same
+    places (within px)."""
+    for key in ("random", "launcher"):
+        p, q = a.get(key), b.get(key)
+        if p is None or q is None:
+            return False
+        if max(abs(p[0] - q[0]), abs(p[1] - q[1])) > px:
+            return False
+    return True
 
 
 def find_launcher_in_grid(cal, random_pos, threshold):
@@ -946,6 +1878,12 @@ def relaunch_roblox(place_id, log=None):
     except Exception as exc:
         log(f"  could not close it: {exc}")
     time.sleep(4.0)
+    return launch_roblox(place_id, log)
+
+
+def launch_roblox(place_id, log=None):
+    """Open the place through the roblox:// handler. True if it launched."""
+    log = log or (lambda m: None)
     url = f"roblox://experiences/start?placeId={place_id}"
     log(f"launching {url}")
     try:
@@ -1022,10 +1960,17 @@ def find_play_button():
     mask = cv2.inRange(hsv, (35, 110, 120), (80, 255, 255))
     nlab, _, stats, cent = cv2.connectedComponentsWithStats(mask, 8)
     best = None
+    merged = False
     for i in range(1, nlab):
         x, y, bw, bh, area = (int(v) for v in stats[i])
         cx, cy = float(cent[i][0]), float(cent[i][1]) + y0
         if not (170 <= bw <= 300 and 16 <= bh <= 90):
+            # green over the button's spot that is too big to be it: the
+            # button ran into green around it (a glowing green pad right
+            # above it, on a real hub). The AI reads "Play" instead.
+            if (area >= 2000 and x <= w / 2 <= x + bw
+                    and y0 + y <= PLAY_AT * h <= y0 + y + bh):
+                merged = True
             continue
         if abs(cx - w / 2) > 50 or not 0.75 * h <= cy <= 0.88 * h:
             continue
@@ -1033,13 +1978,246 @@ def find_play_button():
             continue
         if best is None or area > best[2]:
             best = (x + bw / 2.0, y0 + y + bh * 0.45, area)
-    return (float(best[0]), float(best[1])) if best else None
+    if best:
+        return (float(best[0]), float(best[1]))
+    return read_play_button(img) if merged else None
+
+
+PLAY_AT = 0.82                # the hub's Play button, down the screen
+PLAY_WORD_H = (18.0, 48.0)    # "Play" on it: 30px tall at 100%, more scaled
+
+
+def read_play_button(img):
+    """The hub's Play button found by its word, for when its green ran into
+    green around it: "Play" read at the bottom centre, with the button's
+    green right around the word. img: the 1080-tall BGR picture. (x, y) or
+    None. Only a strip of the screen is read, so it's quick."""
+    if ocr_engine() is None:
+        return None
+    h, w = img.shape[:2]
+    x0 = max(0, int(w / 2 - 260))
+    y0 = int(0.72 * h)
+    crop = np.ascontiguousarray(img[y0:int(0.90 * h), x0:int(w / 2 + 260)])
+    if crop.size == 0:
+        return None
+    green = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV),
+                        (35, 110, 120), (80, 255, 255))
+    up = 2.0
+    for lim in (170, 140):
+        big = cv2.resize(white_text(crop, lim), None, fx=up, fy=up,
+                         interpolation=cv2.INTER_CUBIC)
+        for t, x, y, ww, hh, _ in ocr_words(big):
+            if _letters(t) != "play":
+                continue
+            x, y, ww, hh = x / up, y / up, ww / up, hh / up
+            cx, cy = x0 + x + ww / 2, y0 + y + hh / 2
+            if not PLAY_WORD_H[0] <= hh <= PLAY_WORD_H[1]:
+                continue
+            if abs(cx - w / 2) > 50 or not 0.75 * h <= cy <= 0.88 * h:
+                continue
+            # a green button around the word, not white "Play" on anything
+            box = green[int(max(0, y - 0.4 * hh)):int(y + 1.4 * hh),
+                        int(max(0, x - 0.6 * ww)):int(x + 1.6 * ww)]
+            if box.size and (box > 0).mean() >= 0.45:
+                return (float(cx), float(cy))
+    return None
 
 
 def at_hub():
     """Somewhere the menu has to be walked from: the Free For All lobby (red
     To Hub button) or the main hub (green Play button)."""
     return in_lobby() or find_play_button()
+
+
+FFA_TITLE_MIN_H = 30          # the tile's title is ~70px tall; chat is ~12
+
+
+def find_ffa_title(bgr=None):
+    """Where "Free For All" is written on the mode list, in the 1080-tall
+    picture, or None (no text recognition, or not on screen).
+
+    The AI reads the name rather than trusting a remembered spot, so a list
+    that changed - an event adds a mode below it - still gets the right tile.
+    Read on all eight layouts (16:9, 16:10 and 21:9, 720 to 1080 tall), and
+    nothing on 60 other screens: the title is big "Free ... All" on one line,
+    so a word or two of chat never counts.
+    """
+    if ocr_engine() is None:
+        return None
+    if bgr is None:
+        bgr = np.ascontiguousarray(np.array(ImageGrab.grab())[:, :, ::-1])
+    vw = bgr.shape[1] * VIRT_H / max(1, bgr.shape[0])
+    words = [(x, y, w, h, _letters(t)) for t, x, y, w, h, _ in read_words(bgr)
+             if h >= FFA_TITLE_MIN_H and _letters(t) in ("free", "for", "all")]
+    best = None
+    for fx, fy, fw, fh, ft in words:
+        if ft != "free":
+            continue
+        mid = fy + fh / 2
+        # "All" on the same line, a word's gap to the right. "For" is often
+        # not read on small layouts, so it isn't required.
+        alls = [w for w in words if w[4] == "all" and w[0] > fx + fw * 0.5
+                and abs(w[1] + w[3] / 2 - mid) < fh / 2
+                and w[0] - (fx + fw) < 5 * fh]
+        a3 = min(alls, key=lambda w: w[0]) if alls else None
+        if not a3:
+            continue
+        cx, cy = (fx + a3[0] + a3[2]) / 2, mid
+        if not (0.2 * vw < cx < 0.8 * vw and 0.15 * VIRT_H < cy < 0.95 * VIRT_H):
+            continue
+        if best is None or fh > best[2]:
+            best = (cx, cy, fh)
+    return (best[0], best[1]) if best else None
+
+
+JOIN_TEXT_MIN_H = 15          # "Join this game!" is ~19-25px; chat is ~12
+JOIN_TEXT_TO_BUTTON = 4.6     # the green Play sits this many word-heights
+                              # below the middle of the words (3.9-4.9 on
+                              # the 8 layouts and 2 real spectate shots)
+REJOIN_TELEPORT_EXTRA = 15.0  # teleporting takes a while: wait this much more
+
+
+def read_after_ffa(bgr=None):
+    """What the screen says right after Free For All is clicked, read by the
+    AI: ("teleport", None) - Rivals is already taking you into the game, so
+    there is no Play to press (the blind click used to land on the loading
+    screen); ("join", (x, y)) - spectating, and (x, y) is the green Play
+    under "Join this game!", in the 1080-tall picture; or None (nothing
+    read: the remembered spot is used).
+
+    The words must be big and in the middle of the screen, so the same
+    words typed in chat (small, top left) never count.
+    """
+    if ocr_engine() is None:
+        return None
+    if bgr is None:
+        bgr = np.ascontiguousarray(np.array(ImageGrab.grab())[:, :, ::-1])
+    vw = bgr.shape[1] * VIRT_H / max(1, bgr.shape[0])
+    lines = {}
+    for t, x, y, w, h, line in read_words(bgr):
+        lt = _letters(t)
+        if lt and h >= JOIN_TEXT_MIN_H and _like(t, "teleporting") >= 0.8:
+            return ("teleport", None)
+        if lt in ("join", "this", "game") and h >= JOIN_TEXT_MIN_H:
+            lines.setdefault(line, {})[lt] = (x, y, w, h)
+    for ws in lines.values():
+        # "Join" itself is sometimes not read (21:9): "this game" is enough
+        if "this" not in ws or "game" not in ws:
+            continue
+        tx, ty, tw, th = ws["this"]
+        gx, gy, gw, gh = ws["game"]
+        jx = ws["join"][0] if "join" in ws else tx - (gx - tx)
+        if not jx < tx < gx < tx + 6 * th:
+            continue
+        cx, cy = (jx + gx + gw) / 2, ty + th / 2
+        if not (0.3 * vw < cx < 0.8 * vw and 0.4 * VIRT_H < cy < 0.85 * VIRT_H):
+            continue
+        return ("join", (cx, cy + JOIN_TEXT_TO_BUTTON * th))
+    return None
+
+
+MATCH_CLOCK = re.compile(r"\d{1,2}:\d{2}")
+
+
+def read_match_clock(bgr=None):
+    """The match clock at the top middle ("3:13"), read by the AI, or None
+    (no clock on screen, or no text recognition). It sits in its own dark
+    box, so it reads the same on any map: read on all 6 real stall shots."""
+    if ocr_engine() is None:
+        return None
+    if bgr is None:
+        bgr = np.ascontiguousarray(np.array(ImageGrab.grab())[:, :, ::-1])
+    vw = bgr.shape[1] * VIRT_H / max(1, bgr.shape[0])
+    # the whole screen, not just the top: a cut-off strip read worse
+    for t, x, y, w, h, _ in read_words(bgr):
+        if (MATCH_CLOCK.fullmatch(t) and h >= 10
+                and 0.42 * vw < x + w / 2 < 0.58 * vw and y < 0.08 * VIRT_H):
+            return t
+    return None
+
+
+# ---- 1.3 the AI checks every pick. Rivals prints the weapon in your hands
+# over the hotbar, bottom right, ending at the screen's right edge: on a 1080
+# screen "Grenade Launcher" reads at x 1568-1904, y ~870, 27-38px tall (gold
+# on the owner's PC; other names are white). The death screen's text sits in
+# the same rows but ends near x 1600, so only a name that reaches the right
+# edge counts. Read right on 4 real stall shots and 2 other in-game shots
+# ("Wildcat", "Fists"); nothing on 9 death screens counted.
+HELD_BOX = (700, 340, 125)    # width from the right, top and bottom from the
+                              # bottom edge - 1080 tall, UI at 100%. Not lower:
+                              # with the hotbar in the picture "Fists" was
+                              # never read
+HELD_EDGE = 50.0              # the name ends this close to the right edge
+HELD_MIN_H = 20.0             # ...and is at least this tall
+HELD_FIRST = 2.5              # after a pick, before the first read
+HELD_AGAIN = 1.0              # between reads
+HELD_FOR = 15.0               # nothing read this long after a pick: let it be
+HELD_GIVE_UP = 3              # "wrong weapon" this many times in a row: the
+                              # name can't be read right here, stop checking
+SCAN_1 = 0x02                 # key 1: the first (primary) weapon
+
+
+def _held_pictures(crop):
+    """The two ways the held name reads: plain grey (white names) and only
+    the gold pixels (the gold name on a bright wall was lost in plain grey)."""
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    gold = ((hsv[..., 0] >= 15) & (hsv[..., 0] <= 40) & (hsv[..., 1] > 90)
+            & (hsv[..., 2] > 170))
+    return (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY),
+            255 - gold.astype(np.uint8) * 255)
+
+
+def held_name_is(t):
+    """A name read over the hotbar: "launcher", "other", or None when it's
+    too close to call. The English name may read a little garbled
+    ("Grenaaed.un?her" is 0.79 like it); a name in another language must
+    read nearly whole, or "Grenade" (a utility) would pass for the French
+    "Lance-grenades". Checked on every Rivals weapon name: all "other"."""
+    low = _letters(t)
+    if len(low) < 3:
+        return None
+    en = difflib.SequenceMatcher(None, low, "grenadelauncher").ratio()
+    tr = max(difflib.SequenceMatcher(None, low, _letters(w)).ratio()
+             for w in LAUNCHER_WORDS[1:])
+    if "aunch" in low or en >= 0.7 or tr >= 0.8:
+        return "launcher"
+    if en < 0.66 and tr < 0.75:
+        return "other"
+    return None
+
+
+def read_held(bgr, s=None):
+    """What's in your hands, read off a screenshot (BGR, any size):
+    ("launcher" | "other" | None, the name read). None: no name read, or
+    one too garbled to call. s: the UI size (ui_growth())."""
+    if ocr_engine() is None:
+        return None, ""
+    img = np.ascontiguousarray(_virt(bgr))       # grab_bgr() is a view
+    H, W = img.shape[:2]
+    s = max(1.0, ui_growth() if s is None else s)
+    bw, top, bot = HELD_BOX
+    x0, y0 = max(0, int(W - bw * s)), max(0, int(H - top * s))
+    crop = img[y0:max(y0 + 1, int(H - bot * s)), x0:W]
+    if crop.shape[0] < 10 or crop.shape[1] < 10:
+        return None, ""
+    other = None
+    for pic in _held_pictures(crop):
+        big = cv2.resize(pic, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        lines = {}
+        for t, x, y, w, h, ln in ocr_words(big):
+            lines.setdefault(ln, []).append((x / 2, t, (x + w) / 2, h / 2))
+        for ws in lines.values():
+            ws.sort()
+            if (x0 + max(q[2] for q in ws) < W - HELD_EDGE * s
+                    or max(q[3] for q in ws) < HELD_MIN_H * s):
+                continue
+            name = " ".join(q[1] for q in ws)
+            what = held_name_is(name)
+            if what == "launcher":
+                return "launcher", name
+            if what == "other" and other is None:
+                other = name
+    return ("other", other) if other else (None, "")
 
 
 def find_join_button():
@@ -1232,6 +2410,34 @@ def span(secs):
     return f"{s}s"
 
 
+def _amount(x):
+    """1.4 under ten, then whole numbers with commas."""
+    return f"{x:.1f}" if x < 10 else f"{round(x):,}"
+
+
+def fun_facts(total, loadouts, rejoins, runs):
+    """The Misc page's silly numbers, from the lifetime stats."""
+    if total < 60:
+        return ["Nothing AFK'd yet. Press Start, then go touch grass."]
+    facts = [
+        f"{span(total)} of AFK so far. That's {_amount(total / 5400)} "
+        f"Shrek movies back to back.",
+        f"That's {_amount(total / 28800)} full nights of sleep, spent "
+        f"jumping in Rivals.",
+        f"About {round(total / 0.4):,} jumps. Your space bar didn't feel "
+        f"a thing.",
+    ]
+    if loadouts:
+        facts.append(f"{loadouts:,} Grenade Launchers picked. The launcher "
+                     f"is tired.")
+    if rejoins:
+        facts.append(f"{rejoins:,} trips back into Free For All. The lobby "
+                     f"knows you by now.")
+    if runs:
+        facts.append(f"{runs:,} runs started. Glass so hard.")
+    return facts
+
+
 def draw_gem(canvas, x, y, size, dim=False):
     """The faceted gem from the icon, in four polygons (a 20x20 design)."""
     k = size / 20.0
@@ -1240,6 +2446,7 @@ def draw_gem(canvas, x, y, size, dim=False):
              ((0, 8, 7, 8, 10, 19), "#5ecbff"),
              ((13, 8, 20, 8, 10, 19), "#2b93d1"))
     for pts, colour in faces:
+        colour = tint(colour)
         if dim:
             colour = blend(colour, PANEL, 0.55)
         canvas.create_polygon([x + p * k if i % 2 == 0 else y + p * k
@@ -1256,6 +2463,66 @@ DAY_TODAY = ("#c9f1ff", ACCENT)
 SHIMMER_RUN = ("#203a51", ACCENT)
 SHIMMER_AMBER = ("#3a3016", AMBER)
 SHIMMER_RECTS = 17
+
+
+# ---- 1.3 themes (Misc page). Every colour above is a shade of the ice blue,
+# so a theme turns them all to another hue at once. Lightness is kept, so the
+# contrast is too. GREEN, RED and AMBER never change: they mean something.
+# A theme is applied once at start-up, before any widget exists - widgets
+# keep the colours they were made with, so a change waits for a restart.
+THEMED = ("ACCENT", "ACCENT_SOFT", "ACCENT_DEEP", "INK", "BG", "PANEL",
+          "CARD", "CARD_HI", "LINE", "TEXT", "SUBTLE", "MUTED", "VIOLET",
+          "VIOLET_SOFT", "INSET", "HAIRLINE", "SHEEN", "ACCENT_DIM",
+          "KEYCAP_LINE", "NAV_ACTIVE", "NAV_HOVER", "DAY_TRACK", "DAY_ZERO",
+          "DAY_BAR", "DAY_TODAY", "SHIMMER_RUN")
+_BASE_COLOURS = {_n: globals()[_n] for _n in THEMED}
+BASE_HUE = 199              # ACCENT's hue: themes are measured from it
+# name: (hue in degrees - None keeps the blue -, saturation multiplier)
+THEMES = {
+    "Glass": (None, 1.0),
+    "Ruby": (350, 1.0),
+    "Toxic": (95, 1.0),
+    "Gold": (45, 1.0),
+    "Bubblegum": (322, 1.0),
+    "Amethyst": (268, 1.0),
+    "Ghost": (None, 0.0),
+}
+DEFAULT_THEME = "Glass"
+_theme = THEMES[DEFAULT_THEME]
+
+
+def tint(colour, theme=None):
+    """#rrggbb `colour` (a Glass colour) in `theme`, or the current one."""
+    hue, sat = _theme if theme is None else theme
+    if hue is None and sat == 1.0:
+        return colour
+    r, g, b = (int(colour[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+    h, lum, s = colorsys.rgb_to_hls(r, g, b)
+    if hue is not None:
+        h = (h + (hue - BASE_HUE) / 360.0) % 1.0
+    r, g, b = colorsys.hls_to_rgb(h, lum, min(1.0, s * sat))
+    return "#%02x%02x%02x" % tuple(round(x * 255) for x in (r, g, b))
+
+
+def apply_theme(name):
+    """Recolour every THEMED colour for theme `name` (unknown: Glass), always
+    from the Glass originals, so it can be called any number of times.
+    Returns the name it used."""
+    global _theme
+    if name not in THEMES:
+        name = DEFAULT_THEME
+    _theme = THEMES[name]
+    g = globals()
+    for n, base in _BASE_COLOURS.items():
+        g[n] = (tuple(tint(c) for c in base) if isinstance(base, tuple)
+                else tint(base))
+    return name
+
+
+# Fonts the Misc page offers (only the ones this PC has are shown). "" is
+# the normal Segoe UI.
+FONT_CHOICES = ("Comic Sans MS", "Bahnschrift", "Consolas", "Trebuchet MS",
+                "Georgia", "Segoe Print", "Courier New", "Arial")
 
 
 def render_day_bars(w, h, bars, bg=None, ss=4, glow_px=6):
@@ -1538,6 +2805,31 @@ def _wait_for_exit(pid, seconds=30):
     if handle:
         k32.WaitForSingleObject(handle, int(seconds * 1000))
         k32.CloseHandle(handle)
+
+
+def restart_command(pid):
+    """What opens GlassMacro again once process `pid` has closed."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--after", str(pid)]
+    exe = sys.executable
+    quiet = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.exists(quiet):                   # no console window
+        exe = quiet
+    return [exe, os.path.abspath(__file__), "--after", str(pid)]
+
+
+def restart_self(pid, popen=None):
+    """Start the new copy (it waits for this one to close). The Misc page's
+    Restart now - a theme or font only takes at start-up."""
+    cmd = restart_command(pid)
+    env = dict(os.environ)
+    # a one-file build that starts itself again would otherwise share THIS
+    # copy's unpacked files - which are deleted the moment this copy closes
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    here = os.path.dirname(os.path.abspath(
+        cmd[0] if getattr(sys, "frozen", False) else cmd[1]))
+    (popen or subprocess.Popen)(cmd, cwd=here, env=env, close_fds=True,
+                                creationflags=0x00000008 | 0x00000200)
 
 
 # GlassMacro is ONE exe from 1.2.0 on. Its update zip still has an _internal
@@ -2616,6 +3908,8 @@ class GlassMacro(ctk.CTk):
         self._key_picking = None        # which hotkey Settings is waiting for
         self._key_handles = ()
         self._settings_defaults()
+        # before the first widget: widgets keep the colours they're made with
+        self._theme_name = apply_theme(self.settings.get("theme"))
         self._fit_to_screen()
         self.configure(fg_color=BG)
         self._set_icon()
@@ -2632,6 +3926,11 @@ class GlassMacro(ctk.CTk):
         self.running = False
         self.watching = False
         self.calibrating = False
+        self._chat_after_join = False       # say the "back in FFA" message
+        self._ai_learn = False              # the run reads the picker itself
+        self._ai_learned_at = 0.0
+        self._held_wrong = 0                # "wrong weapon in hand" in a row
+        self._recheck_pick = False          # the AI checks the next picker
         self._run_clicked_at = float("-inf")
         self._q = queue.Queue()
 
@@ -2643,6 +3942,7 @@ class GlassMacro(ctk.CTk):
         self.bind("<KeyPress>", self._key_pressed, add="+")
         self._after_update()
         self._warn_display()
+        self.after(1200, self._detect_at_open)
         self.protocol("WM_DELETE_WINDOW", self._close)
 
     # -- cross-thread UI. tkinter's after() is not thread safe, so workers
@@ -2676,7 +3976,12 @@ class GlassMacro(ctk.CTk):
                     dst[k] = v
         if not isinstance(self.settings, dict):
             self.settings = {}
-        fill(self.settings, {"webhook": webhook_defaults()})
+        fill(self.settings, {"webhook": webhook_defaults(),
+                             "chat": chat_defaults()})
+        ch, new = self.settings["chat"], chat_defaults()
+        for k, old in OLD_CHAT_DEFAULTS.items():
+            if ch.get(k) == old:
+                ch[k] = new[k]
 
     # ---------------------------------------------------------------- ui --
     def _set_icon(self):
@@ -2808,12 +4113,22 @@ class GlassMacro(ctk.CTk):
             self._fam_icon = "Segoe MDL2 Assets"
         else:
             self._fam_icon = None
+        # 1.3: the font picked on the Misc page, if this PC has it. One
+        # family for both weights - "bold" is Tk's own bolding of it.
+        pick = self.settings.get("font") or ""
+        self._font_name = pick if pick in fams else ""
+        self._font_families = fams
+        self._fam_base = self._fam                  # Segoe UI, for "Normal"
+        if self._font_name:
+            self._fam = self._fam_semi = self._font_name
         self._fonts = {}
 
     def F(self, size, semi=False, bold=False, family=None):
         key = (size, semi, bold, family)
         if key not in self._fonts:
             fam = family or (self._fam_semi if semi else self._fam)
+            # a Misc-page font has no semibold family: headings go bold
+            bold = bold or (semi and not family and bool(self._font_name))
             self._fonts[key] = ctk.CTkFont(family=fam, size=size,
                                            weight="bold" if bold else "normal")
         return self._fonts[key]
@@ -2936,6 +4251,7 @@ class GlassMacro(ctk.CTk):
         self._build_stats(self._pages["stats"])
         self._build_discord(self._pages["discord"])
         self._build_about(self._pages["about"])
+        self._build_misc(self._pages["misc"])
         self._build_toast()
         self._build_rail_tip()
         self._bind_keys()
@@ -2973,6 +4289,8 @@ class GlassMacro(ctk.CTk):
                      "APP", "\ue713", "⚙"),
         "about": ("About", f"{APP_NAME} {APP_VER}",
                   "APP", "\ue946", "ⓘ"),
+        "misc": ("Misc", "Themes, fonts and chat messages",
+                 "APP", "\ue790", "✦"),
     }
 
     def _build_sidebar(self, sw, sh):
@@ -3260,11 +4578,13 @@ class GlassMacro(ctk.CTk):
         elif key == "stats":
             self._paint_stats()
             self._draw_days(True)
+        elif key == "misc":
+            self._paint_fun()
 
     def _start_page(self):
         """Weapons until set up; otherwise the page it was on last time (when
         Remember is on), or Home."""
-        if not self._ready():
+        if not self._can_start():
             return "weapons"
         page = self.settings.get("page")
         if (self.settings.get("remember", True) is not False
@@ -3297,7 +4617,7 @@ class GlassMacro(ctk.CTk):
                                                  - self.session_start)
                         if self.session_start else "Running")
                 colour = GREEN
-            elif not self._ready():
+            elif not self._can_start():
                 text, colour = "Setup needed", AMBER
             else:
                 text, colour = "Idle", None
@@ -3378,7 +4698,7 @@ class GlassMacro(ctk.CTk):
             return
         self._run_clicked_at = now
         self.toggle_run()
-        if not self._ready():
+        if not self._can_start():
             self._show_page("weapons")
             self._toast("Set up your weapons first · three hovers in the "
                         "weapon picker", "warn")
@@ -3426,8 +4746,9 @@ class GlassMacro(ctk.CTk):
 
     # ---- toasts: one small note at a time, bottom-right, inside the window
     # (never a Windows pop-up: those stay for _notify and the update ask) ----
-    TOAST_KINDS = {"ok": ("✓", GREEN), "info": ("●", ACCENT),
-                   "warn": ("!", AMBER), "err": ("×", RED)}
+    # colour NAMES: looked up when shown, so a theme reaches them
+    TOAST_KINDS = {"ok": ("✓", "GREEN"), "info": ("●", "ACCENT"),
+                   "warn": ("!", "AMBER"), "err": ("×", "RED")}
 
     def _build_toast(self):
         t = ctk.CTkFrame(self, fg_color=CARD_HI, corner_radius=12,
@@ -3452,13 +4773,23 @@ class GlassMacro(ctk.CTk):
         self._toast_fn = None
         self._toast_anim = None
 
-    def _toast(self, text, kind="info", action=None):
-        """Show a note for 3.2 s. A new one replaces the one showing.
-        action = (label, function) adds a link to it."""
+    TOAST_MS = 3200
+    SCREEN_TOAST_MS = 6200      # the screen notes at open stay 3 s longer
+
+    def _toast(self, text, kind="info", action=None, pic=None, ms=None):
+        """Show a note for 3.2 s (or ms). A new one replaces the one showing.
+        action = (label, function) adds a link to it; pic = a CTkImage shown
+        in place of the glyph."""
         try:
             glyph, colour = self.TOAST_KINDS.get(kind,
                                                  self.TOAST_KINDS["info"])
-            self._toast_glyph.configure(text=glyph, text_color=colour)
+            colour = globals()[colour]
+            if pic is not None:
+                self._toast_glyph.configure(text="", image=pic)
+            else:
+                self._toast_glyph.configure(text=glyph, text_color=colour,
+                                            image=None)
+                self._toast_glyph._label.configure(image="")
             self._toast_text.configure(text=text)
             if action:
                 label, self._toast_fn = action
@@ -3474,7 +4805,8 @@ class GlassMacro(ctk.CTk):
             self._toast_anim = None
             showing = bool(self._toast_w.winfo_manager())
             self._toast_slide(0 if showing or not self._motion() else 1)
-            self._toast_job = self.after(3200, self._toast_hide)
+            self._toast_job = self.after(ms or self.TOAST_MS,
+                                         self._toast_hide)
         except Exception:
             pass
 
@@ -3663,7 +4995,7 @@ class GlassMacro(ctk.CTk):
         if self._log_alert:
             want["log"] = (None, None, RED)
         try:
-            if not self._ready():
+            if not self._can_start():
                 want["weapons"] = (None, None, AMBER)
         except Exception:
             pass
@@ -3704,8 +5036,8 @@ class GlassMacro(ctk.CTk):
     # ---- changed in Settings) are the only global keys ----
     def _bind_keys(self):
         order = list(self.PAGE_INFO)
-        for i, key in enumerate(order[:9], start=1):
-            self.bind(f"<Control-Key-{i}>",
+        for i, key in enumerate(order[:10], start=1):       # the 10th is Ctrl+0
+            self.bind(f"<Control-Key-{i % 10}>",
                       lambda _e, k=key: self._key_page(k))
         self.bind("<Control-Tab>", lambda _e: self._key_cycle(1))
         for seq in ("<Control-Shift-Tab>", "<Control-ISO_Left_Tab>"):
@@ -3724,7 +5056,8 @@ class GlassMacro(ctk.CTk):
         # and runs before the root binding, so a focused text box would
         # turn 0.82 into 0.28. A binding on the entry itself runs first
         # and its "break" stops both the class and the root binding.
-        for e in (self.e_log, self.e_thresh, self.e_hook, self.e_uid):
+        for e in (self.e_log, self.e_thresh, self.e_hook, self.e_uid,
+                  self.e_chat["start"], self.e_chat["rejoin"]):
             for k in ("t", "T"):
                 e._entry.bind(f"<Control-{k}>", self._key_pin)
 
@@ -3934,13 +5267,13 @@ class GlassMacro(ctk.CTk):
                            border_width=1, border_color=LINE)
         box.pack(fill="both", expand=True)
         # the raw log - every line, timestamped, for bug reports
-        self.txt = ctk.CTkTextbox(box, fg_color=PANEL, text_color="#c3cfdd",
+        self.txt = ctk.CTkTextbox(box, fg_color=PANEL, text_color=tint("#c3cfdd"),
                                   border_width=0, wrap="word",
                                   font=ctk.CTkFont(family="Consolas", size=11),
                                   scrollbar_button_color=LINE,
                                   scrollbar_button_hover_color=MUTED)
         self.txt.tag_config("ts", foreground=MUTED)
-        self.txt.tag_config("top", foreground="#d5e0ec")
+        self.txt.tag_config("top", foreground=tint("#d5e0ec"))
         self.txt.tag_config("sub", foreground=SUBTLE)
         # made after the tags above, so they win over them
         tb = self.txt._textbox
@@ -4334,8 +5667,10 @@ class GlassMacro(ctk.CTk):
                     ts.configure(text="")
                     gl.configure(text="")
                     ch.configure(text="")
-                    ti.configure(text="Nothing yet · press Start with "
-                                      "Rivals open." if i == 0 and not items
+                    first = ("Nothing yet · press Start with Rivals open."
+                             if self._ready() else
+                             "Nothing yet · set up your weapons first.")
+                    ti.configure(text=first if i == 0 and not items
                                  else "", text_color=MUTED)
         except Exception:
             pass
@@ -4386,9 +5721,13 @@ class GlassMacro(ctk.CTk):
         top.pack(fill="x")
         ctk.CTkLabel(top, text="Set up your weapons", text_color=TEXT,
                      font=self.F(18, semi=True), height=24).pack(side="left")
-        ctk.CTkLabel(top, text="one time · about 30 seconds",
-                     text_color=MUTED, font=self.F(11), height=24
-                     ).pack(side="right")
+        # with the AI this whole guide is optional: Start reads the picker
+        self._keyed(ctk.CTkLabel(top, text="", text_color=ACCENT
+                                 if ai_available() else MUTED,
+                                 font=self.F(11), height=24),
+                    "optional · {start} already uses the AI"
+                    if ai_available() else "one time · about 30 seconds"
+                    ).pack(side="right")
         self.lbl_intro = self._keyed(ctk.CTkLabel(
             body, text="", text_color=SUBTLE, font=self.F(12), anchor="w",
             justify="left", wraplength=470, height=18),
@@ -4455,6 +5794,19 @@ class GlassMacro(ctk.CTk):
                                       justify="left", wraplength=440,
                                       height=18)
         self.lbl_guide.pack(fill="x", pady=(12, 0))
+        # the quick way first: one press and it reads the picker itself
+        pic = emoji_image("\u2728", 96)
+        if pic is not None:
+            tall = self._px(20)
+            pic = ImageTk.PhotoImage(pic.resize(
+                (max(1, round(tall * pic.width / pic.height)), tall),
+                Image.LANCZOS))
+        self._auto_pic = pic
+        fam, size = self._tkfont(15, semi=True)
+        self.btn_auto = BracketBar(
+            body, self._auto_text(), self.auto_setup, self._px,
+            (fam, size, "bold" if self._font_name else "normal"), image=pic)
+        self.btn_auto.pack(fill="x", pady=(10, 0))
         self.btn_cal = ctk.CTkButton(
             body, text="I'm on the weapon picker · start setup",
             height=46, corner_radius=12, fg_color=ACCENT,
@@ -4499,7 +5851,7 @@ class GlassMacro(ctk.CTk):
 
         def p(n):
             return self._px(n * k)
-        tile, bar, slot = "#22314a", "#2f4260", "#22314a"
+        tile, bar, slot = tint("#22314a"), tint("#2f4260"), tint("#22314a")
         # the loadout slots along the top
         for i in range(4):
             x = p(8) + i * p(22)
@@ -4566,7 +5918,13 @@ class GlassMacro(ctk.CTk):
                                       hover_color=CARD_HI, text_color=TEXT,
                                       font=self.F(12), command=self.calibrate)
         self.btn_redo.pack(side="right")
-        self._rewrap_on(inner, (self._wp_cal,), indent=180)
+        self.btn_auto_redo = ctk.CTkButton(
+            inner, text="Auto redo", width=96, height=34, corner_radius=10,
+            fg_color="transparent", border_width=1, border_color=LINE,
+            hover_color=CARD_HI, text_color=TEXT, font=self.F(12),
+            command=self.auto_setup)
+        self.btn_auto_redo.pack(side="right", padx=(0, 8))
+        self._rewrap_on(inner, (self._wp_cal,), indent=290)
 
     # ---- activity: a readable feed, with the raw log one click away ----
     def _build_activity(self, page):
@@ -4738,20 +6096,18 @@ class GlassMacro(ctk.CTk):
     def _build_settings(self, page):
         self.set_page = self._scroll_page(page)
         sp = self.set_page
+        self._build_detect(sp)
 
         # saved since 1.1 - they used to reset to On at every launch
         self._group(sp, "WHILE IT RUNS")
         card = self._card(sp, corner_radius=14)
         card.pack(fill="x")
-        self.sw_fullscreen = self._switch_row(
-            card, "Keep Roblox fullscreen",
-            "Presses F11 if Roblox ends up windowed.", first=True,
-            on=self.settings.get("keep_fullscreen", True),
-            command=lambda: self._switch_saved("keep_fullscreen",
-                                               "sw_fullscreen"))
+        # No fullscreen switch any more: Roblox is ALWAYS kept fullscreen.
+        # The built-in way into FFA was recorded fullscreen, and windowed every
+        # click is off by the title bar - some buttons were simply missed.
         self.sw_reconnect = self._switch_row(
             card, "Reconnect automatically",
-            "Clicks Reconnect, or restarts Roblox.",
+            "Clicks Reconnect, or restarts Roblox.", first=True,
             on=self.settings.get("auto_reconnect", True),
             command=lambda: self._switch_saved("auto_reconnect",
                                                "sw_reconnect"))
@@ -4815,7 +6171,8 @@ class GlassMacro(ctk.CTk):
                 ("weapons", "Redo setup, match sensitivity, Live test"),
                 ("wayback", "How it gets back into Free For All"),
                 ("discord", "Alerts in your own Discord channel"),
-                ("about", "Version, updates and shortcuts"))):
+                ("about", "Version, updates and shortcuts"),
+                ("misc", "Themes, fonts and chat messages"))):
             self._link_row(card, self.PAGE_INFO[key][0], note,
                            lambda k=key: self._show_page(k), first=i == 0)
 
@@ -4930,9 +6287,8 @@ class GlassMacro(ctk.CTk):
         for k, b in getattr(self, "_key_btns", {}).items():
             b.configure(text=self.keys[k])
         self._paint_run()
-        if not (self.running or self.calibrating) and self._ready():
-            self.set_state("Ready", self._kt("Open Rivals and press {start}, "
-                                             "or hit Start."), MUTED)
+        if not (self.running or self.calibrating) and self._can_start():
+            self._say_ready()
 
     def _switch_saved(self, key, name):
         self.settings[key] = bool(getattr(self, name).get())
@@ -5078,8 +6434,8 @@ class GlassMacro(ctk.CTk):
                                     anchor="w", height=16)
         self.lbl_way.pack(fill="x", pady=(10, 0))
 
-        link = ctk.CTkLabel(sp, text="Reconnect and fullscreen switches "
-                                     "are on the Settings page ›",
+        link = ctk.CTkLabel(sp, text="The Reconnect switch is on the "
+                                     "Settings page ›",
                             text_color=ACCENT, font=self.F(11, semi=True),
                             height=16, cursor="hand2")
         link.pack(pady=(16, 8))
@@ -5264,8 +6620,7 @@ class GlassMacro(ctk.CTk):
             if empty:
                 return
             st, t = self._stats, self._st
-            t["total"].configure(text=span(v["total"]) if v["total"] >= 60
-                                 else "0m")
+            t["total"].configure(text=span(v["total"]))
             first = str(st.get("first_run", ""))[:10]
             t["total"].sub.configure(text=f"since {self._day(first)}"
                                      if first else "")
@@ -5914,7 +7269,7 @@ class GlassMacro(ctk.CTk):
                  ("{stop}", "Stop · works while Rivals is in front"),
                  ("{setup}", "During setup: save the spot under the mouse"),
                  ("Esc", "Cancel a setup or a teach"),
-                 ("Ctrl 1–9", "Go to a page, in sidebar order"),
+                 ("Ctrl 1–0", "Go to a page, in sidebar order · 0 is Misc"),
                  ("Ctrl Tab", "Next page · with Shift, the one before"),
                  ("Ctrl F", "Search the log"),
                  ("Ctrl T", "Keep on top while idle, on or off"),
@@ -6010,6 +7365,332 @@ class GlassMacro(ctk.CTk):
                             height=16, cursor="hand2")
         link.pack(pady=(16, 8))
         link.bind("<Button-1>", lambda _e: self._open_release_page())
+
+    # ---- 1.3 Misc page: theme, font, chat messages, fun numbers ---------
+    FONT_NORMAL = "Normal"
+    CHAT_ROWS = (("start", "When a run starts",
+                  "Every time you press Start."),
+                 ("rejoin", "Back in Free For All after a disconnect",
+                  "After it reconnects or restarts Roblox, once it has "
+                  "picked a loadout again."))
+    CHAT_TIP = ("End a message with an emoji code like :sob and it presses "
+                "Enter twice: once to pick the emoji, once to send. Up to "
+                f"{CHAT_MAX} letters. Try it waits 3 seconds, then types "
+                "into Roblox, so click into Roblox straight away.")
+
+    def _build_misc(self, page):
+        sp = self._scroll_page(page)
+
+        self._group(sp, "THEME")
+        card = self._card(sp, corner_radius=14)
+        card.pack(fill="x")
+        box = ctk.CTkFrame(card, fg_color="transparent")
+        box.pack(fill="x", padx=14, pady=(12, 10))
+        grid = ctk.CTkFrame(box, fg_color="transparent")
+        grid.pack(fill="x")
+        self._swatches = {}
+        for i, name in enumerate(THEMES):
+            look = THEMES[name]
+            b = ctk.CTkButton(
+                grid, text=name, width=104, height=34, corner_radius=10,
+                fg_color=tint("#5ecbff", look),
+                hover_color=tint("#a5e4ff", look),
+                text_color=tint("#06131d", look), border_width=2,
+                border_color=CARD, font=self.F(12, semi=True),
+                command=lambda n=name: self._theme_picked(n))
+            b.grid(row=i // 4, column=i % 4, padx=(0, 8), pady=(0, 8),
+                   sticky="w")
+            self._swatches[name] = b
+        self.lbl_theme = ctk.CTkLabel(box, text="", text_color=SUBTLE,
+                                      font=self.F(11), anchor="w", height=16)
+        self.lbl_theme.pack(fill="x")
+
+        self._group(sp, "FONT")
+        card = self._card(sp, corner_radius=14)
+        card.pack(fill="x")
+        self._font_card = card
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(12, 6))
+        fonts = [self.FONT_NORMAL] + [f for f in FONT_CHOICES
+                                      if f in self._font_families]
+        want = self.settings.get("font") or ""
+        self.opt_font = ctk.CTkOptionMenu(
+            row, values=fonts, width=180, height=30, corner_radius=8,
+            fg_color=PANEL, button_color=CARD_HI, button_hover_color=LINE,
+            text_color=TEXT, dropdown_fg_color=CARD,
+            dropdown_hover_color=CARD_HI, dropdown_text_color=TEXT,
+            font=self.F(12), dropdown_font=self.F(12),
+            command=self._font_picked)
+        self.opt_font.set(want if want in fonts else self.FONT_NORMAL)
+        self.opt_font.pack(side="right")
+        txt = ctk.CTkFrame(row, fg_color="transparent")
+        txt.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(txt, text="Text font", text_color=TEXT, font=self.F(13),
+                     anchor="w", height=18).pack(fill="x")
+        ctk.CTkLabel(txt, text="Every word in GlassMacro.", text_color=SUBTLE,
+                     font=self.F(11), anchor="w", height=16).pack(fill="x")
+        self._font_sample = ctk.CTkFont(
+            family=(want if want in fonts else "") or self._fam_base, size=14)
+        ctk.CTkLabel(card, text="Glass so hard · Grenade Launcher · 0123456789",
+                     text_color=TEXT, font=self._font_sample, anchor="w",
+                     height=24).pack(fill="x", padx=14, pady=(0, 12))
+
+        # shows only while a theme or font is waiting for the restart
+        self.restart_bar = self._card(sp, corner_radius=14)
+        row = ctk.CTkFrame(self.restart_bar, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=10)
+        self.btn_restart = ctk.CTkButton(
+            row, text="Restart now", width=110, height=30, corner_radius=10,
+            fg_color=ACCENT, hover_color=ACCENT_SOFT, text_color=INK,
+            font=self.F(12, semi=True), command=self._restart_app)
+        self.btn_restart.pack(side="right")
+        self.lbl_restart = ctk.CTkLabel(row, text="", text_color=TEXT,
+                                        font=self.F(12), anchor="w",
+                                        justify="left", height=18)
+        self.lbl_restart.pack(side="left", fill="x", expand=True)
+
+        self._group(sp, "CHAT")
+        card = self._card(sp, corner_radius=14)
+        card.pack(fill="x")
+        ch = self.settings.get("chat")
+        ch = ch if isinstance(ch, dict) else chat_defaults()
+        self.sw_chat = self._switch_row(
+            card, "Chat messages",
+            "Says something in Rivals chat: presses /, types it, then Enter.",
+            first=True, on=ch.get("on", True) is not False,
+            command=self._chat_switched)
+        self.e_chat = {}
+        self._chat_jobs = {}
+        for kind, title, note in self.CHAT_ROWS:
+            ctk.CTkFrame(card, height=1, fg_color=HAIRLINE,
+                         corner_radius=0).pack(fill="x", padx=1)
+            box = ctk.CTkFrame(card, fg_color="transparent")
+            box.pack(fill="x", padx=14, pady=10)
+            ctk.CTkLabel(box, text=title, text_color=TEXT, font=self.F(13),
+                         anchor="w", height=18).pack(fill="x")
+            ctk.CTkLabel(box, text=note, text_color=SUBTLE, font=self.F(11),
+                         anchor="w", height=16).pack(fill="x")
+            row = ctk.CTkFrame(box, fg_color="transparent")
+            row.pack(fill="x", pady=(6, 0))
+            e = ctk.CTkEntry(row, height=32, corner_radius=8, border_width=1,
+                             border_color=KEYCAP_LINE, fg_color=PANEL,
+                             text_color=TEXT, font=self.F(12),
+                             placeholder_text="Empty: says nothing",
+                             placeholder_text_color=MUTED)
+            e.pack(side="left", fill="x", expand=True)
+            self._entry_set(e, clean_chat(ch.get(kind, "")))
+            e.bind("<KeyRelease>", lambda _e, k=kind: self._chat_edited(k),
+                   add="+")
+            e.bind("<FocusOut>", lambda _e, k=kind: self._chat_save(k, True),
+                   add="+")
+            b = self._ghost(row, "Try it", lambda k=kind: self._chat_try(k))
+            b.configure(width=70, height=32)
+            b.pack(side="right", padx=(8, 0))
+            self.e_chat[kind] = e
+        foot = ctk.CTkFrame(card, fg_color="transparent")
+        foot.pack(fill="x", padx=14, pady=(0, 12))
+        self.lbl_chat = ctk.CTkLabel(
+            foot, text=self.CHAT_TIP, text_color=MUTED, font=self.F(11),
+            anchor="w", justify="left", height=16, wraplength=520)
+        self.lbl_chat.pack(fill="x")
+        self._rewrap_on(foot, (self.lbl_chat,))
+
+        self._group(sp, "JUST FOR FUN")
+        card = self._card(sp, corner_radius=14)
+        card.pack(fill="x")
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=12)
+        b = self._ghost(row, "Another", self._fun_next)
+        b.pack(side="right", padx=(10, 0))
+        self.lbl_fun = ctk.CTkLabel(row, text="", text_color=TEXT,
+                                    font=self.F(13), anchor="w",
+                                    justify="left", wraplength=420)
+        self.lbl_fun.pack(side="left", fill="x", expand=True)
+        self._rewrap_on(row, (self.lbl_fun,), indent=100)
+        self._fun_i = 0
+        self._chat_try_job = None
+        self._paint_misc()
+        self._paint_fun()
+
+    def _wanted_look(self):
+        theme = self.settings.get("theme")
+        theme = theme if theme in THEMES else DEFAULT_THEME
+        font = self.settings.get("font") or ""
+        font = font if font in self._font_families else ""
+        return theme, font
+
+    def _paint_misc(self):
+        theme, font = self._wanted_look()
+        for name, b in self._swatches.items():
+            b.configure(border_color=TEXT if name == theme else CARD)
+        self.lbl_theme.configure(
+            text=f"{self._theme_name} is on now."
+            + (f" {theme} shows after a restart."
+               if theme != self._theme_name else ""))
+        waiting = []
+        if theme != self._theme_name:
+            waiting.append(f"the {theme} theme")
+        if font != self._font_name:
+            waiting.append(f"the {font or 'normal'} font")
+        if waiting:
+            say = " and ".join(waiting)
+            self.lbl_restart.configure(
+                text=say[0].upper() + say[1:]       # not capitalize(): Toxic
+                + " show" + ("" if len(waiting) > 1 else "s")
+                + " after a restart.")
+            if not self.restart_bar.winfo_manager():
+                self.restart_bar.pack(fill="x", pady=(10, 0),
+                                      after=self._font_card)
+        elif self.restart_bar.winfo_manager():
+            self.restart_bar.pack_forget()
+
+    def _theme_picked(self, name):
+        self.settings["theme"] = name
+        save_settings(self.settings)
+        self._paint_misc()
+
+    def _font_picked(self, choice):
+        self.settings["font"] = "" if choice == self.FONT_NORMAL else choice
+        save_settings(self.settings)
+        try:
+            self._font_sample.configure(
+                family=self.settings["font"] or self._fam_base)
+        except Exception:
+            pass
+        self._paint_misc()
+
+    def _restart_app(self):
+        if (self.running or self.watching or self.calibrating
+                or self._setup_active or getattr(self, "_updating", False)):
+            self._toast("Stop GlassMacro first, then restart", "warn")
+            return
+        try:
+            restart_self(os.getpid())
+        except Exception as exc:
+            self.log(f"couldn't restart GlassMacro: {exc}")
+            self._toast("Couldn't restart - close and open it yourself",
+                        "err")
+            return
+        self.log("restarting GlassMacro for the new look")
+        self._close()
+
+    # -- chat settings
+    def _chat_settings(self):
+        ch = self.settings.get("chat")
+        if not isinstance(ch, dict):
+            ch = self.settings["chat"] = chat_defaults()
+        return ch
+
+    def _chat_switched(self):
+        self._chat_settings()["on"] = bool(self.sw_chat.get())
+        save_settings(self.settings)
+
+    def _chat_edited(self, kind):
+        """Saved a moment after typing stops (and again on leaving the box)."""
+        job = self._chat_jobs.pop(kind, None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._chat_jobs[kind] = self.after(
+            500, lambda: self._chat_save(kind, False))
+
+    def _chat_save(self, kind, tidy):
+        self._chat_jobs.pop(kind, None)
+        e = self.e_chat[kind]
+        text = clean_chat(e.get())
+        ch = self._chat_settings()
+        if ch.get(kind) != text:
+            ch[kind] = text
+            save_settings(self.settings)
+        if tidy and e.get() != text:        # leaving the box: show what's kept
+            self._entry_set(e, text)
+
+    def _chat_try(self, kind):
+        """Type the message in Roblox 3 seconds from now - time to switch."""
+        self._chat_save(kind, True)
+        text = clean_chat(self._chat_settings().get(kind, ""))
+        if not text:
+            self.lbl_chat.configure(text="That message is empty - nothing to "
+                                         "type.", text_color=AMBER)
+            return
+        if self.running or self.calibrating or self.watching:
+            self.lbl_chat.configure(text="Stop GlassMacro first - a run is "
+                                         "using the keyboard.",
+                                    text_color=AMBER)
+            return
+        if self._chat_try_job:
+            try:
+                self.after_cancel(self._chat_try_job)
+            except Exception:
+                pass
+
+        def count(n):
+            if n:
+                self.lbl_chat.configure(
+                    text=f"Switch to Roblox… typing it in {n}",
+                    text_color=ACCENT)
+                self._chat_try_job = self.after(1000, lambda: count(n - 1))
+                return
+            self._chat_try_job = None
+            # Start (F1) during the countdown: the run has the keyboard now,
+            # and typing into it would mix the two
+            if self.running or self.calibrating or self.watching:
+                self.lbl_chat.configure(text="A run started - nothing was "
+                                             "typed.", text_color=AMBER)
+                return
+            if not focused():
+                self.lbl_chat.configure(text="Roblox wasn't in front - "
+                                             "nothing was typed.",
+                                        text_color=AMBER)
+                return
+            self.lbl_chat.configure(text="Typing it in Roblox…",
+                                    text_color=ACCENT)
+
+            def still_ok():
+                return focused() and not self.running
+
+            def run():
+                said = send_chat(text, still_ok)
+                self._ui(lambda: self.lbl_chat.configure(
+                    text="Typed it in Roblox." if said else
+                    "Stopped halfway: Roblox stopped being in front.",
+                    text_color=GREEN if said else AMBER))
+            threading.Thread(target=run, daemon=True).start()
+        count(3)
+
+    def _chat(self, kind, log, ok=None):
+        """Say the `kind` message ("start" or "rejoin") in Rivals chat, if
+        chat is on and the message isn't empty. Worker thread only."""
+        ch = self.settings.get("chat")
+        if not isinstance(ch, dict) or ch.get("on") is False:
+            return False
+        text = clean_chat(ch.get(kind, ""))
+        if not text:
+            return False
+        ok = ok or (lambda: self.running and focused())
+        if not ok():
+            return False
+        what = "start" if kind == "start" else "back in Free For All"
+        said = send_chat(text, ok)
+        log(f"chat: typed the {what} message" if said else
+            f"chat: gave up on the {what} message - Roblox wasn't in front")
+        return said
+
+    # -- fun numbers
+    def _paint_fun(self):
+        try:
+            v = self._stats_now()
+            facts = fun_facts(v["total"], v["loadouts"], v["rejoins"],
+                              v["runs"])
+            self.lbl_fun.configure(text=facts[self._fun_i % len(facts)])
+        except Exception:
+            pass
+
+    def _fun_next(self):
+        self._fun_i += 1
+        self._paint_fun()
 
     def _paint_upd(self, note, colour=None):
         """About's update line: what the last check found."""
@@ -6122,6 +7803,223 @@ class GlassMacro(ctk.CTk):
         finally:
             self._slider_guard = False
 
+    # ---- auto detect preset (top of Settings) ----
+    DETECT_IDLE = ("Reads your screen size, its shape and Windows scaling "
+                   "and applies them, then checks your weapon setup and way "
+                   "back still fit.")
+
+    def _build_detect(self, sp):
+        """One long bracketed bar, not a small ghost button - it is the
+        first thing to press when something looks off. The checklist under it is
+        only filled in once it has been pressed."""
+        self._group(sp, "SCREEN PRESET")
+        card = self._card(sp, corner_radius=14, border_color=ACCENT_DEEP)
+        card.pack(fill="x")
+        self._sheen(card)
+        box = ctk.CTkFrame(card, fg_color="transparent")
+        box.pack(fill="x", padx=14, pady=14)
+        pic = emoji_image("\U0001F4BB", 96)
+        if pic is not None:
+            tall = self._px(20)
+            pic = ImageTk.PhotoImage(pic.resize(
+                (max(1, round(tall * pic.width / pic.height)), tall),
+                Image.LANCZOS))
+        self._detect_pic = pic
+        fam, size = self._tkfont(15, semi=True)
+        self.btn_detect = BracketBar(
+            box, self._detect_text(), self._detect_preset, self._px,
+            (fam, size, "bold" if self._font_name else "normal"), image=pic)
+        self.btn_detect.pack(fill="x")
+        self.lbl_detect = ctk.CTkLabel(
+            box, text=self.DETECT_IDLE, text_color=SUBTLE, font=self.F(11),
+            anchor="w", justify="left", wraplength=560)
+        self.lbl_detect.pack(fill="x", pady=(10, 0))
+        self._detect_rows = ctk.CTkFrame(box, fg_color="transparent")
+        self._detect_notes = [self.lbl_detect]      # wrapped to fit
+        self._detect_box = box
+        self._detect_busy = False
+        box.bind("<Configure>", lambda e: self._detect_wrap(e.width),
+                 add="+")
+
+    def _detect_wrap(self, width):
+        """The summary spans the card; each note sits after its tile and
+        leaves room for the link at the end of the row."""
+        self._rewrap(width, self._detect_notes[:1])
+        self._rewrap(width, self._detect_notes[1:], indent=160)
+
+    def _detect_text(self, busy=False):
+        word = "Detecting..." if busy else "Auto-Detect & Apply Screen Preset"
+        return word if self._detect_pic is not None else "\U0001F4BB  " + word
+
+    def _detect_preset(self):
+        """The button: a short "Detecting..." so a press visibly does
+        something, then the checklist."""
+        if self._detect_busy:
+            return
+        self._detect_busy = True
+        self.btn_detect.set(self._detect_text(busy=True), enabled=False)
+        self.after(450, self._detect_done)
+
+    def _detect_done(self):
+        try:
+            self._detect_now()
+        finally:
+            self._detect_busy = False
+            self.btn_detect.set(self._detect_text(), enabled=True)
+
+    def _detect_now(self, at_open=False):
+        """Detect the screen and apply what fits it - the button, and by
+        itself at open. (sw, sh, pct, ok)."""
+        (sw, sh), pct = screen_size(), display_scaling()
+        # Apply: a way back taught on another screen shape goes, so the
+        # built-in route (the owner's own) is the one in use and shown
+        gone = [] if self.running else preset_misfits(sw, sh, self.cal)
+        if gone:
+            for key in gone:
+                self.cal.pop(key, None)
+            save_cal(self.cal)
+            self._show_ffa()
+            self.log("auto detect: the way back was taught on another "
+                     "screen shape - switched to the built-in route")
+        rows = detect_preset(sw, sh, pct, self.cal, ai=ai_available())
+        summary, ok = preset_summary(sw, sh, pct, rows)
+        # the same repaint _recheck_display does: sidebar foot, About,
+        # the Weapons guide's warning
+        self._screen_ok, self._scaling = screen_supported(sw, sh), pct
+        self._paint_res(sw, sh, pct)
+        self._paint_guide_warning()
+        if (ok is not False and not self.running and self._state_title
+                in ("Lower Windows scaling", "Made for widescreens")):
+            self._show_cal()                 # back to Ready
+        self._paint_detect(rows, summary, ok)
+        bad = [r[2].lower() for r in rows if r[1] is False]
+        if at_open:
+            pass                        # _warn_display already said what's off
+        elif bad:
+            self.log(f"heads up: auto detect found {len(bad)} to fix "
+                     f"({', '.join(bad)}) on {sw}x{sh} at {pct}%")
+        else:
+            self.log(f"screen check: {sw}x{sh} at {pct}% "
+                     f"({aspect_name(sw, sh)}) - all good")
+        return sw, sh, pct, ok
+
+    def _detect_at_open(self, tries=30):
+        """A moment after opening, detect the screen by itself - so a new
+        download is set for its screen without pressing anything. Waits
+        until the window is actually showing (it may open minimised)."""
+        try:
+            if not self.winfo_viewable():
+                if tries:
+                    self.after(2000, self._detect_at_open, tries - 1)
+                return
+            self._announce_screen()
+        except Exception:
+            pass
+
+    def _announce_screen(self):
+        """Detect and apply; say so (log + note) the first time, and again
+        only when the screen or its scaling changed since."""
+        sw, sh, pct, ok = self._detect_now(at_open=True)
+        seen = [sw, sh, pct]
+        if self.settings.get("screen_seen") == seen:
+            return
+        self.settings["screen_seen"] = seen
+        save_settings(self.settings)
+        if ok is False:
+            return                      # _warn_display has said what's wrong
+        taught = (self.cal or {}).get("ffa_path")
+        if taught and not owner_route(taught, sw, sh):
+            self.log(f"screen detected: {sw}x{sh} at {pct}% - using the way "
+                     f"back you taught")
+        elif creator_screen(sw, sh, pct):
+            self.log(f"screen detected: {sw}x{sh} at {pct}% - same screen and "
+                     f"scale as GlassMacro's owner, so the owner's own way "
+                     f"into FFA is set")
+            self._toast("Same screen and scale as GlassMacro's owner · the "
+                        "owner's way into FFA is set", "ok",
+                        pic=self._owner_pic(), ms=self.SCREEN_TOAST_MS)
+        else:
+            self.log(f"screen detected: {sw}x{sh} at {pct}% - the owner's way "
+                     f"into FFA, fitted to this screen")
+            self._toast(f"Screen detected · {sw}×{sh} at {pct}% · the "
+                        f"owner's way into FFA fits it", "ok",
+                        ms=self.SCREEN_TOAST_MS)
+
+    def _owner_pic(self):
+        """The owner line's emoji as a colour picture (Tk draws emoji grey),
+        or None if the emoji font is missing."""
+        if not hasattr(self, "_owner_img"):
+            pic = emoji_image(OWNER_EMOJI, 64)
+            tall = 16
+            self._owner_img = None if pic is None else ctk.CTkImage(
+                light_image=pic, dark_image=pic,
+                size=(max(1, round(tall * pic.width / pic.height)), tall))
+        return self._owner_img
+
+    def _paint_detect(self, rows, summary, ok):
+        text, pic = summary, None
+        if summary.endswith(OWNER_EMOJI):
+            pic = self._owner_pic()
+            if pic is not None:
+                text = summary[:-len(OWNER_EMOJI)].rstrip() + " "
+        self.lbl_detect.configure(
+            text=text, image=pic, compound="right",
+            font=self.F(12, semi=True),
+            text_color=GREEN if ok else AMBER if ok is False else ACCENT)
+        if pic is None:
+            self.lbl_detect._label.configure(image="")   # CTk keeps an old one
+        for w in self._detect_rows.winfo_children():
+            w.destroy()
+        del self._detect_notes[1:]
+        if not self._detect_rows.winfo_manager():
+            self._detect_rows.pack(fill="x", pady=(4, 0))
+        for key, good, title, note in rows:
+            glyph, fill, colour = (("✓", GREEN_DIM, GREEN) if good else
+                                   ("!", AMBER_DIM, AMBER) if good is False
+                                   else ("•", ACCENT_DIM, ACCENT))
+            row = ctk.CTkFrame(self._detect_rows, fg_color="transparent")
+            row.pack(fill="x", pady=(8, 0))
+            ctk.CTkLabel(row, text=glyph, width=28, height=28,
+                         corner_radius=9, fg_color=fill, text_color=colour,
+                         font=self.F(12, semi=True, family=self._fam_sym)
+                         ).pack(side="left", anchor="n")
+            fix = self._detect_fix(key, good)
+            if fix:
+                text, go = fix
+                link = ctk.CTkLabel(row, text=text, text_color=ACCENT,
+                                    font=self.F(11, semi=True), height=16,
+                                    cursor="hand2")
+                link.pack(side="right", anchor="n", pady=(1, 0))
+                link.bind("<Button-1>", lambda _e, g=go: g())
+            txt = ctk.CTkFrame(row, fg_color="transparent")
+            txt.pack(side="left", fill="x", expand=True, padx=(12, 0))
+            ctk.CTkLabel(txt, text=title, text_color=TEXT, anchor="w",
+                         height=16, font=self.F(13, semi=True)).pack(fill="x")
+            n = ctk.CTkLabel(txt, text=note, text_color=SUBTLE, anchor="w",
+                             justify="left", font=self.F(11))
+            n.pack(fill="x")
+            self._detect_notes.append(n)
+        w = self._detect_box.winfo_width()
+        if w > 1:
+            self._detect_wrap(w)
+
+    def _detect_fix(self, key, good):
+        """The link at the end of a row that needs something done."""
+        if good is True:
+            return None
+        if key == "scaling":
+            return "Display settings ›", self._open_display_settings
+        if key == "weapons":
+            return (("Redo setup ›" if good is False else
+                     "Set up ›"), lambda: self._show_page("weapons"))
+        return None
+
+    def _open_display_settings(self):
+        try:
+            os.startfile("ms-settings:display")
+        except Exception as exc:
+            self.log(f"couldn't open display settings: {exc}")
+
     # ---- screen checks ----
     def _paint_res(self, sw, sh, pct):
         screen_ok = screen_supported(sw, sh)
@@ -6218,12 +8116,12 @@ class GlassMacro(ctk.CTk):
         layout. Windows scaling changes the size of the tiles (4-9% bigger at
         125-150%), so a setup made before a change no longer matches. Say so,
         rather than sit in a match never picking a weapon."""
-        was = (self.cal or {}).get("layout")
-        if not (isinstance(was, list) and len(was) == 2 and was[1]):
+        if same_layout((self.cal or {}).get("layout"),
+                       layout_tag(sw, sh, pct)):
             return
-        now = layout_tag(sw, sh, pct)
-        if (abs(was[0] - now[0]) <= now[0] * 0.02
-                and abs(was[1] - now[1]) <= now[1] * 0.02):
+        if ai_available():
+            self.log("AI setup: the screen changed since the weapon setup - "
+                     "the AI reads the weapon picker again when a run starts")
             return
         self.log("heads up: the weapon setup was made on a different screen "
                  "layout - redo the weapon setup so the picker is recognised")
@@ -6295,9 +8193,13 @@ class GlassMacro(ctk.CTk):
             return True                   # one notice is enough
         # one quiet line on the Log page / log.txt, so "did it even check?" has
         # an answer - the feed ignores it
-        note = (f"update check: up to date (latest on GitHub is {found[0]})"
-                if found
-                else "update check: couldn't reach GitHub - will try later")
+        if not found:
+            note = "update check: couldn't reach GitHub - will try later"
+        elif version_tuple(found[0]) < version_tuple(APP_VER):
+            note = (f"update check: up to date - this copy ({APP_VER}) is "
+                    f"newer than GitHub's {found[0]}")
+        else:
+            note = f"update check: up to date (latest on GitHub is {found[0]})"
         self._ui(lambda n=note: (self.log(n), self._paint_upd(n)))
         return False
 
@@ -6836,6 +8738,41 @@ class GlassMacro(ctk.CTk):
         ("calibration looks like the same", "Redo setup",
          "Random, then the Grenade Launcher, then the loadout slot.",
          "RED", None),
+        ("AI setup: learned the weapon picker", "AI learned your weapons",
+         "Grenade Launcher + Random saved · picking now.", "GREEN", None),
+        ("AI setup: no weapon setup yet", "AI setup",
+         "The AI reads your weapon picker the first time it opens.",
+         "ACCENT", None),
+        ("AI setup: the launcher's picture changed", "AI fixed the launcher",
+         "Read its name · setup updated, no pick lost.", "GREEN", None),
+        ("the Grenade Launcher is in your hands", "In a match",
+         "The AI checked · Grenade Launcher in hand.", "GREEN", None),
+        ("the Grenade Launcher is out now", "In a match",
+         "Pressed 1 · the Grenade Launcher is out.", "GREEN", None),
+        ("AI check: holding", "Wrong weapon in hand",
+         "Not the Grenade Launcher · the AI checks the next picker.",
+         "AMBER", None),
+        ("AI check: the Grenade Launcher is at", "AI fixed the launcher",
+         "The setup pointed at another weapon · fixed.", "GREEN", None),
+        ("AI setup: the screen changed", "Screen changed",
+         "The AI reads your weapon picker again when a run starts.",
+         "ACCENT", None),
+        ("picks in a row failed - the AI", "Re-reading the picker",
+         "Picks kept failing · the AI reads the weapon picker again.",
+         "AMBER", None),
+        ("AI setup: the saved setup missed", "Re-reading the picker",
+         "The saved setup stopped matching · the AI reads it again.",
+         "AMBER", None),
+        ("AI setup: still can't read the Grenade Launcher",
+         "Set up by hand", "The AI can't read the launcher's name · Weapons "
+         "page, three hovers.", "AMBER", None),
+        ("AI setup: saw the weapon picker but", "AI couldn't read the picker",
+         "It tries again the next time the picker opens.", "AMBER", None),
+        ("auto setup: open the weapon picker", "Auto setup",
+         "Open the weapon picker in Rivals, then press {setup} there.",
+         "ACCENT", None),
+        ("NOTE: auto setup:", "Auto setup couldn't finish",
+         "The Log page says why \u00b7 or set up by hand.", "AMBER", None),
         ("calibration saved", "Weapons set up",
          "Open Rivals and press {start}, or hit Start.", "GREEN", None),
         ("from the LOBBY", "Teaching the way back · 1 of 3",
@@ -6900,6 +8837,11 @@ class GlassMacro(ctk.CTk):
          "Roblox isn't fullscreen", "press F11 in Roblox"),
         ("screen check:", "screenok", "\u2713", "GREEN",
          "Screen settings look right", "screen and scaling are fine"),
+        ("scale as GlassMacro's owner", "screenok", "\u2713", "GREEN",
+         "Same screen and scale as GlassMacro's owner",
+         "the owner's way into FFA is set"),
+        ("screen detected:", "screenok", "\u2713", "GREEN",
+         "Screen detected", "set up for this screen"),
         ("heads up: Windows scaling is", "scaling", "!", "AMBER",
          "Too much Windows scaling", "lower it in Windows display settings"),
         ("heads up: this screen is", "screen", "!", "AMBER",
@@ -6908,6 +8850,28 @@ class GlassMacro(ctk.CTk):
          "Setup needs redoing", "the screen or its scaling changed"),
         ("NOTE: those two points are almost", "needsetup", "!", "AMBER",
          "Setup needs redoing", "the same spot was hovered twice"),
+        ("NOTE: setup check:", "needsetup", "!", "AMBER",
+         "Setup may miss", "the Log page says why"),
+        ("NOTE: auto setup:", "autofail", "!", "AMBER",
+         "Auto setup couldn't finish", "the Log page says why"),
+        ("AI setup: learned the weapon picker", "ailearn", "✓", "GREEN",
+         "AI learned your weapons", "Grenade Launcher + Random"),
+        ("AI setup: the launcher's picture changed", "aifix", "✓", "GREEN",
+         "AI fixed the launcher", "read its name, setup updated"),
+        ("the Grenade Launcher is out now", "aiheld", "✓", "GREEN",
+         "AI took out the launcher", "you were holding another weapon"),
+        ("AI check: holding", "wrongweapon", "!", "AMBER",
+         "Wrong weapon in hand", "the AI checks the next picker"),
+        ("AI check: the Grenade Launcher is at", "aifix", "✓", "GREEN",
+         "AI fixed the launcher", "the setup pointed at another weapon"),
+        ("picks in a row failed - the AI", "airelearn", "!", "AMBER",
+         "AI is re-reading the picker", "picks kept failing"),
+        ("AI setup: the saved setup missed", "airelearn", "!", "AMBER",
+         "AI is re-reading the picker", "the saved setup stopped matching"),
+        ("AI setup: still can't read the Grenade Launcher", "aihand", "!",
+         "AMBER", "AI can't read the launcher", "set up by hand on Weapons"),
+        ("AI setup: the screen changed", "aiscreen", "✦", "ACCENT",
+         "Screen changed", "the AI reads the picker again"),
         ("updated: GlassMacro", "updated", "\u2713", "GREEN",
          "Updated", "you're on the newest version"),
         ("update failed:", "updfail", "!", "AMBER", "Update didn't work",
@@ -7432,15 +9396,16 @@ class GlassMacro(ctk.CTk):
     def _refresh_layout(self):
         """Home shows the status card once setup is done; until then a card
         pointing at the Weapons page, where the guide lives."""
-        want = self._setup_active or not self._ready()
+        want = self._setup_active or not self._can_start()
         if want == self._guide_visible:
             return
         self._guide_visible = want
         if want:
             self.hero.grid_remove()
             self.tiles.grid_remove()
-            self.home_low.grid_remove()
             self.cta.grid(row=0, column=0, sticky="ew")
+            # the setup summary and recent activity still fill the rest
+            self.home_low.grid(row=2, column=0, sticky="nsew", pady=(12, 0))
             # the Weapons page: the guide instead of the summary
             self.weap_ready.pack_forget()
             self.guide.pack(fill="x", pady=(16, 0), before=self._det_group)
@@ -7555,6 +9520,15 @@ class GlassMacro(ctk.CTk):
         except ValueError:
             return self._saved_threshold()
 
+    def _say_ready(self):
+        if self._ready():
+            self.set_state("Ready", self._kt("Open Rivals and press {start}, "
+                                             "or hit Start."), MUTED)
+        else:
+            self.set_state("Ready", self._kt(
+                "Open Rivals and press {start} · the AI reads your weapon "
+                "picker the first time it opens."), MUTED)
+
     def _ready(self):
         """Calibrated well enough that Start will actually run."""
         if not self.cal or not self.cal.get("tab_offset"):
@@ -7579,12 +9553,13 @@ class GlassMacro(ctk.CTk):
                         fg_color=CARD_HI, hover_color=CARD_HI, text_color=MUTED,
                         glyph_color=ACCENT, border_color=LINE, key_fg=PANEL,
                         key_border=KEYCAP_LINE, key_text=MUTED)
-        elif self._ready():
+        elif self._can_start():
             b.configure(text="Start", glyph="▶", key=self.keys["start"],
                         fg_color=ACCENT,
                         hover_color=ACCENT_SOFT, text_color=INK,
                         glyph_color=INK, border_color=ACCENT,
-                        key_fg="#4ab8ec", key_border="#2b93d1", key_text=INK)
+                        key_fg=tint("#4ab8ec"), key_border=tint("#2b93d1"),
+                        key_text=INK)
         else:
             b.configure(text="Set up first", glyph="!", key=self.keys["start"],
                         fg_color=CARD_HI, hover_color=LINE, text_color=MUTED,
@@ -7611,12 +9586,28 @@ class GlassMacro(ctk.CTk):
                 sub.configure(text=cal_text)
                 tile.configure(text="✓", fg_color=GREEN_DIM,
                                text_color=GREEN)
+        else:
+            # Home's summary row, shown under the setup card before setup
+            if ai_available():
+                # nothing to do: the first run reads the picker itself
+                self.lbl_weap.configure(text="Weapons · the AI sets them up")
+                self.lbl_cal.configure(text="It reads your weapon picker the "
+                                            "first time it opens")
+                self.weap_tile.configure(text="✦", fg_color=ACCENT_DIM,
+                                         text_color=ACCENT)
+            else:
+                self.lbl_weap.configure(text="Weapons not set up")
+                self.lbl_cal.configure(text="Three hovers in the weapon "
+                                            "picker, about 30 seconds")
+                self.weap_tile.configure(text="!", fg_color=AMBER_DIM,
+                                         text_color=AMBER)
         self._paint_run()
+        self._paint_recent()
         self._paint_guide()
         self._refresh_layout()
-        if not self.running and self._ready() and not self._setup_active:
-            self.set_state("Ready", self._kt("Open Rivals and press {start}, "
-                                             "or hit Start."), MUTED)
+        if (not self.running and self._can_start()
+                and not self._setup_active):
+            self._say_ready()
         self._apply_topmost()        # the pin comes back once setup ends
         self._paint_pill()
         self._paint_badges()
@@ -7680,49 +9671,433 @@ class GlassMacro(ctk.CTk):
                 self._ui(lambda: self.log("timed out - nothing saved"))
                 return
 
-            (rx, ry), (gx, gy), (tx, ty) = spots
-            shot = grab_gray()
-            h, w = shot.shape
-            x0, y0 = max(0, rx - GRAB // 2), max(0, ry - GRAB // 2)
-            x1, y1 = min(w, x0 + GRAB), min(h, y0 + GRAB)
-            cv2.imwrite(TEMPLATE_PATH, shot[y0:y1, x0:x1])
-            gx0, gy0 = max(0, gx - GRAB // 2), max(0, gy - GRAB // 2)
-            cv2.imwrite(GL_TEMPLATE_PATH,
-                        shot[gy0:min(h, gy0 + GRAB), gx0:min(w, gx0 + GRAB)])
-            cal = {
-                "screen": [w, h],
-                # the tiles change size with Windows scaling, so this setup
-                # only fits the layout it was made on
-                "layout": layout_tag(),
-                "anchor_offset": [rx - x0, ry - y0],
-                # constant in pixels however far the grid slides
-                "gl_offset": [gx - rx, gy - ry],
-                # the primary loadout slot, clicked to get back to the weapons
-                # tab. Random appears in EVERY tab, so a perfect Random match
-                # says nothing about which tab is showing - and the macro sat
-                # on the melee tab for minutes refusing to click, correctly.
-                "tab_offset": [tx - rx, ty - ry],
-                "threshold": self.threshold(),
-                "made": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            save_cal(cal)
-            self.cal, self.tile = load_cal()
-            self._ui(self._show_cal)
-            self._ui(lambda: self.log("calibration saved"))
-            dx, dy = cal["gl_offset"]
-            if max(abs(dx), abs(dy)) < 40:
-                self._ui(lambda: self.log(
-                    "NOTE: those two points are almost the same spot - looks "
-                    "like the same tile was hovered twice. Worth redoing."))
-            else:
-                self._ui(lambda x=dx, y=dy: self.log(
-                    f"  launcher is {x:+d}, {y:+d} from Random"))
+            self._save_weapon_setup(grab_gray(), spots)
         except Exception as exc:
             self._ui(lambda e=str(exc): self.log(f"calibration failed: {e}"))
         finally:
             self.calibrating = False
             self._ui(lambda: self.btn_cal.configure(state="normal"))
             self._ui(self._show_cal)
+
+    # a new weapon setup replaces the three spots, never the way back or the
+    # tweaks: redoing setup used to drop the taught way back and the click
+    # nudges along with the old spots
+    WEAPON_KEEP = ("ffa_path", "ffa_scroll_secs", "place_id", "randoms",
+                   "nudge3", "gl_nudge")
+
+    def _save_weapon_setup(self, shot, spots, auto=False, threshold=None,
+                           in_run=False):
+        """Save a weapon setup from a 1080-tall greyscale screenshot and the
+        three spots on it (Random, launcher, first loadout slot), then check
+        it. Runs on the setup thread; threshold is read on the UI thread
+        beforehand when it can be. in_run: the AI learned it mid-run - no
+        "Weapons set up · press Start" status or toast, the run says what
+        happened itself. The notes it found, [] if none."""
+        if threshold is None:
+            threshold = self.threshold()
+        (rx, ry), (gx, gy), (tx, ty) = spots
+        h, w = shot.shape
+        x0, y0 = max(0, rx - GRAB // 2), max(0, ry - GRAB // 2)
+        x1, y1 = min(w, x0 + GRAB), min(h, y0 + GRAB)
+        cv2.imwrite(TEMPLATE_PATH, shot[y0:y1, x0:x1])
+        gx0, gy0 = max(0, gx - GRAB // 2), max(0, gy - GRAB // 2)
+        cv2.imwrite(GL_TEMPLATE_PATH,
+                    shot[gy0:min(h, gy0 + GRAB), gx0:min(w, gx0 + GRAB)])
+        cal = {
+            "screen": [w, h],
+            # the tiles change size with Windows scaling, so this setup
+            # only fits the layout it was made on
+            "layout": layout_tag(),
+            "anchor_offset": [rx - x0, ry - y0],
+            # constant in pixels however far the grid slides
+            "gl_offset": [gx - rx, gy - ry],
+            # the primary loadout slot, clicked to get back to the weapons
+            # tab. Random appears in EVERY tab, so a perfect Random match
+            # says nothing about which tab is showing - and the macro sat
+            # on the melee tab for minutes refusing to click, correctly.
+            "tab_offset": [tx - rx, ty - ry],
+            "threshold": threshold,
+            "made": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        if auto:
+            cal["auto"] = True
+        for key in self.WEAPON_KEEP:
+            if self.cal and key in self.cal:
+                cal[key] = self.cal[key]
+        save_cal(cal)
+        self.cal, self.tile = load_cal()
+        self._ui(self._show_cal)
+        if not in_run:
+            self._ui(lambda: self.log("calibration saved"))
+        dx, dy = cal["gl_offset"]
+        redo = self.auto_setup if auto else self.calibrate
+        if max(abs(dx), abs(dy)) < 40:
+            self._ui(lambda: self.log(
+                "NOTE: those two points are almost the same spot - looks "
+                "like the same tile was hovered twice. Worth redoing."))
+            return ["same spot"]
+        self._ui(lambda x=dx, y=dy: self.log(
+            f"  launcher is {x:+d}, {y:+d} from Random"))
+        try:
+            notes = setup_notes(shot, spots, threshold, max(1.0, ui_growth()))
+        except Exception as exc:
+            notes = []
+            self._ui(lambda e=str(exc): self.log(
+                f"  setup check skipped: {e}"))
+        for line, _toast in notes:
+            self._ui(lambda m=line: self.log("NOTE: setup check: " + m))
+        if notes and not in_run:
+            # replaces the "Weapons set up" toast
+            self._ui(lambda t=notes[0][1]: self._toast(
+                t, "warn", ("Redo", redo)))
+        elif not notes:
+            # (an AI setup mid-run with notes used to log them AND this)
+            self._ui(lambda: self.log(
+                "  setup check: Random and the launcher are clear "
+                "and easy to spot"))
+        return notes
+
+    AUTO_TEXT = "Auto Setup \u00b7 Reads Your Weapon Picker"
+
+    def _auto_text(self, busy=None):
+        text = busy or self.AUTO_TEXT
+        return text if getattr(self, "_auto_pic", None) else "\u2728  " + text
+
+    def _auto_buttons(self, busy=None):
+        """Auto setup's buttons while it waits or reads (busy = the text
+        to show), and back to normal after (busy None)."""
+        bar = getattr(self, "btn_auto", None)
+        if bar is not None:
+            bar.set(text=self._auto_text(busy), enabled=busy is None)
+        state = "disabled" if busy else "normal"
+        for name in ("btn_auto_redo", "btn_cal", "btn_redo"):
+            b = getattr(self, name, None)
+            if b is not None:
+                b.configure(state=state)
+
+    def auto_setup(self):
+        """One press of the setup key with the weapon picker open: it reads
+        the picker and finds all three spots by itself."""
+        if self.calibrating:
+            return
+        if self.running or self.watching:
+            self.log("stop the macro first")
+            return
+        if ocr_engine() is None:
+            self.log("NOTE: auto setup: Windows text recognition isn't "
+                     "available on this PC - use the normal setup instead")
+            self._toast("Auto setup isn't available here \u00b7 set up by "
+                        "hand", "warn", ("Set up", self.calibrate))
+            return
+        self.calibrating = True
+        self._drop_pin()             # it reads the screen under us
+        self._paint_run()
+        self._show_page("weapons")
+        key = self.keys["setup"]
+        self._auto_threshold = self.threshold()   # Tk only on this thread
+        self._auto_buttons(f"Waiting for {key}...")
+        self.log(f"auto setup: open the weapon picker in Rivals and press "
+                 f"{key} (Esc cancels)")
+        threading.Thread(target=self._auto_worker, daemon=True).start()
+
+    def _wait_setup_press(self, seconds=180):
+        """Block until the setup key is pressed (True), or Esc or the time
+        runs out (False)."""
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            ev = keyboard.read_event(suppress=False)
+            if ev.event_type != "down":
+                continue
+            if ev.name == "esc":
+                self._ui(lambda: self.log("auto setup cancelled"))
+                return False
+            if ev.name == self.keys["setup"].lower():
+                wait_key_release(self.keys["setup"])
+                return True
+        self._ui(lambda: self.log("auto setup timed out - nothing saved"))
+        return False
+
+    def _auto_worker(self):
+        try:
+            if not self._wait_setup_press():
+                return
+            self._ui(lambda: self._auto_buttons("Reading the picker..."))
+            best = None
+            for _ in range(3):   # a menu still sliding in gets a second look
+                bgr = np.ascontiguousarray(np.array(ImageGrab.grab())[:, :, ::-1])
+                res = find_setup(bgr)
+                got = (res["random"] is not None) + (res["launcher"] is not None)
+                if best is None or got > best[0]:
+                    best = (got, res, bgr)
+                if got == 2:
+                    break
+                time.sleep(0.3)
+            got, res, bgr = best
+            try:
+                draw_setup(bgr, res, AUTO_SHOT_PATH)
+            except Exception:
+                pass
+            if got < 2:
+                for why in res["why"] or ["couldn't find everything"]:
+                    self._ui(lambda m=why: self.log("NOTE: auto setup: " + m))
+                self._ui(lambda t=res["short"]: self._toast(
+                    f"Auto setup couldn't finish \u00b7 {t}", "warn",
+                    ("By hand", self.calibrate)))
+                return
+            how = res["how"]
+            self._ui(lambda r=res: self.log(
+                f"auto setup: found Random at {r['random']} "
+                f"({how.get('random')}), Grenade Launcher at "
+                f"{r['launcher']} ({how.get('launcher')}), loadout slot at "
+                f"{r['slot']} ({how.get('slot')})"))
+            shot = _virt(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+            notes = self._save_weapon_setup(
+                shot, [res["random"], res["launcher"], res["slot"]], auto=True,
+                threshold=self._auto_threshold)
+            if not notes:
+                self._ui(lambda: self._toast(
+                    "Auto setup done \u00b7 press Start with Rivals open",
+                    "ok"))
+        except Exception as exc:
+            self._ui(lambda e=str(exc): self.log(f"auto setup failed: {e}"))
+        finally:
+            self.calibrating = False
+            self._ui(lambda: self._auto_buttons(None))
+            self._ui(self._show_cal)
+
+    # ---- the AI during a run ----
+    def _can_start(self):
+        """Start will run: set up, or the AI can read the picker itself."""
+        return self._ready() or ai_available()
+
+    def _using_ai(self):
+        """This run finds the picker with the AI, not the saved pictures."""
+        return self._ai_learn or not self._ready()
+
+    @staticmethod
+    def _grab_both():
+        """One screenshot as (full-size BGR for the AI, the 1080-tall grey
+        picture grab_gray() would give)."""
+        rgb = np.array(ImageGrab.grab())
+        return (np.ascontiguousarray(rgb[:, :, ::-1]),
+                _virt(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)))
+
+    def _picker_up_now(self):
+        """Is the weapon picker open? The saved setup's picture when the run
+        trusts it, otherwise the built-in picture of Random."""
+        if not self._using_ai():
+            _sc, p = find_random(self.cal, self.tile, self.threshold())
+            return p is not None
+        gray = grab_gray()
+        quick = random_ref_quick(gray)
+        if quick >= 0.85 or quick < 0.72:
+            return quick >= 0.85
+        # in between: the full-size picture decides. A picker missed here
+        # means menu clicks landing on the weapon grid.
+        return match_random_ref(gray, None, 1.0, 0)[0] >= 0.85
+
+    def _ai_look(self, state, log):
+        """Run worker, while the run has no setup it trusts: look for the
+        weapon picker with the AI. True: read it, saved the setup (the next
+        look picks with it). None: a picker is open but it couldn't read all
+        of it, or it was still moving. False: no picker (or not time yet)."""
+        now = time.time()
+        if now - state["at"] < AI_LOOK_EVERY:
+            # between looks the last answer stands: a picker it couldn't
+            # read yet stays hands-off, instead of being jumped on until the
+            # next look
+            return None if state.get("last", False) is None else False
+        state["at"] = now
+        state["last"] = False
+        bgr, gray = self._grab_both()
+        seen = []
+        if not picker_hint(bgr, gray, seen):
+            return False                # the quick look: no picker here
+        first = find_setup(bgr, seen)
+        if first["random"] is None:
+            return False
+        state["last"] = None
+        if first["launcher"] is None:
+            if (first.get("slot") is not None and self.running and focused()
+                    and now - state.get("tabbed", 0.0) > AI_TAB_GAP):
+                # the picker can open on another tab (secondary, melee,
+                # utility - 9 times in a real log): the first loadout slot
+                # shows the weapons. Read again right after, before giving
+                # this picker up as unreadable.
+                state["tabbed"] = now
+                log("  AI setup: no Grenade Launcher on this tab - clicking "
+                    "the first loadout slot to show the weapons")
+                click(*first["slot"], settle=0.6)
+                state["at"] = 0.0
+                return None
+            if now - state["told"] > 60:
+                state["told"] = now
+                state["misses"] = state.get("misses", 0) + 1
+                if state["misses"] == AI_GIVE_HINT_AFTER:
+                    # a picker the AI can never read - Roblox in another
+                    # language, say. Without this it would wait all night.
+                    log("AI setup: still can't read the Grenade Launcher "
+                        "after 3 pickers - if Roblox isn't in English, stop "
+                        "and set up by hand on the Weapons page (three hovers)")
+                else:
+                    log(f"AI setup: saw the weapon picker but "
+                        f"{first.get('short') or 'could not read it'} - it "
+                        f"tries again next time it opens")
+            return None
+        # a second look that must agree: a menu still sliding in reads a
+        # little off, and its pictures would be saved off too. Quick when it
+        # can be: only the Random picture where the first look found it
+        # (0.005 s) - the whole picker read again took 0.2-1 s
+        time.sleep(AI_QUICK_GAP)
+        still = self._ai_still(first)
+        if still is False:
+            return None                 # moved: read it again next look
+        if still:
+            res = first
+        else:
+            bgr, gray = self._grab_both()
+            res = find_setup(bgr)
+            if not setups_agree(first, res):
+                return None
+        state["last"] = False
+        try:
+            draw_setup(bgr, res, AUTO_SHOT_PATH)
+        except Exception:
+            pass
+        self._save_weapon_setup(
+            gray, [res["random"], res["launcher"], res["slot"]], auto=True,
+            in_run=True)
+        self._ai_learn = False
+        self._ai_learned_at = time.time()
+        log(f"AI setup: learned the weapon picker - Random at "
+            f"{res['random']}, Grenade Launcher at {res['launcher']}, "
+            f"loadout slot at {res['slot']}")
+        return True
+
+    @staticmethod
+    def _ai_still(first):
+        """The second look, the quick way: a new screenshot still shows the
+        Random picture where the first look read it (within AI_AGREE_PX).
+        None: can't tell this way - a Random read by its name alone gets the
+        full second look."""
+        if not first.get("how", {}).get("random", "").startswith(
+                ("name + picture", "picture only")):
+            return None
+        r, s = first["random"], first.get("scale", 1.0)
+        score, pt, _ = match_random_ref(grab_gray(), r, s, 3 * AI_AGREE_PX)
+        return (score >= 0.75 and pt is not None
+                and max(abs(pt[0] - r[0]), abs(pt[1] - r[1])) <= AI_AGREE_PX)
+
+    def _ai_fix_launcher(self, pos):
+        """Mid-pick, the saved launcher picture is nowhere on the open
+        picker: read it with the AI. The launcher's spot, with the setup saved
+        again from this screen, or None. Random must be read where the saved
+        picture found it, so it really is this picker on the weapons tab."""
+        bgr, gray = self._grab_both()
+        res = find_setup(bgr)
+        r, g = res["random"], res["launcher"]
+        if (r is None or g is None
+                or max(abs(r[0] - pos[0]), abs(r[1] - pos[1]))
+                > 2 * AI_AGREE_PX):
+            return None
+        try:
+            draw_setup(bgr, res, AUTO_SHOT_PATH)
+        except Exception:
+            pass
+        self._save_weapon_setup(gray, [r, g, res["slot"]], auto=True,
+                                in_run=True)
+        self._ai_learned_at = time.time()
+        return g
+
+    def _ai_recheck(self, pos, spot):
+        """The launcher's spot on the open picker, read by the AI: `spot`
+        when the setup still points at it (within 2 x AI_AGREE_PX), the read
+        spot - with the setup saved again from this screen - when it moved,
+        None when the AI can't read this picker. Random must be read where the
+        saved picture found it, so it really is this picker."""
+        bgr, gray = self._grab_both()
+        res = find_setup(bgr)
+        r, g = res["random"], res["launcher"]
+        near = 2 * AI_AGREE_PX
+        if (r is None or g is None
+                or max(abs(r[0] - pos[0]), abs(r[1] - pos[1])) > near):
+            return None
+        if max(abs(g[0] - spot[0]), abs(g[1] - spot[1])) <= near:
+            return spot
+        try:
+            draw_setup(bgr, res, AUTO_SHOT_PATH)
+        except Exception:
+            pass
+        self._save_weapon_setup(gray, [r, g, res["slot"]], auto=True,
+                                in_run=True)
+        self._ai_learned_at = time.time()
+        return g
+
+    @staticmethod
+    def _held_start():
+        """A new check of what's in your hands, for a pick just made."""
+        now = time.time()
+        return {"due": now + HELD_FIRST, "end": now + HELD_FOR,
+                "keyed": False, "seen": ""}
+
+    def _held_check(self, held, log):
+        """Run worker, picker closed: read the name over the hotbar. The
+        Grenade Launcher: done. Something else: press 1 (the first weapon)
+        and read again; still not it: say so and have the AI check the next
+        picker. Nothing readable: try again shortly, until HELD_FOR is up.
+        The check as it now stands, or None when it's finished."""
+        now = time.time()
+        what, name = read_held(grab_bgr())
+        if what == "other" and find_join_button() is not None:
+            # spectating: the name over the hotbar is the weapon of whoever
+            # you're watching, not yours (seen on 2 real spectate shots)
+            what = None
+        if what == "launcher":
+            self._held_wrong = 0
+            if held["keyed"]:
+                log(f"  AI check: you were holding {held['seen']} - pressed "
+                    f"1, the Grenade Launcher is out now")
+            else:
+                log("  AI check: the Grenade Launcher is in your hands")
+            return None
+        if what == "other" and not held["keyed"]:
+            # the launcher may be picked but not out: 1 takes it out
+            if not (self.running and focused()):
+                return None
+            tap_key(SCAN_1)
+            held.update(keyed=True, seen=name, due=now + HELD_AGAIN)
+            return held
+        if what == "other":
+            self._held_wrong += 1
+            shot = (save_event_shot("wrongweapon")
+                    if self.sw_shots.get() else None)
+            log(f"NOTE: AI check: holding {name}, not the Grenade Launcher - "
+                f"the AI checks the weapon picker at the next pick"
+                + (f" - saved {shot}" if shot else ""))
+            if self._held_wrong >= HELD_GIVE_UP:
+                log("AI check: it keeps reading another weapon - stopped "
+                    "checking for this run")
+            self._recheck_pick = True
+            return None
+        if now >= held["end"]:
+            return None
+        held["due"] = now + HELD_AGAIN
+        return held
+
+    def _ai_peek(self, log):
+        """The saved setup hasn't matched a picker for a while: is one open
+        that the AI can read? Then the saved pictures stopped matching (a
+        Rivals update, a new look) and the AI reads the picker again."""
+        bgr, gray = self._grab_both()
+        if not picker_hint(bgr, gray):
+            return False
+        res = find_setup(bgr)
+        if res["random"] is None or res["launcher"] is None:
+            return False
+        self._ai_learn = True
+        log("AI setup: the saved setup missed an open weapon picker - the "
+            "AI reads it again")
+        return True
 
     def teach_ffa(self):
         """Learn the four spots that get from the lobby back into FFA.
@@ -7808,7 +10183,8 @@ class GlassMacro(ctk.CTk):
             text="Taught on this PC" if taught else "Built in",
             text_color=TEXT)
         self.lbl_ffa_home.configure(
-            text="Taught on this PC" if taught else "Built in · works as is")
+            text="Taught on this PC" if taught else
+            "Built in · the owner's own route")
 
     # ---- Roblox closed or crashed. Worker thread only.
     def _roblox_closed_check(self, log):
@@ -7845,13 +10221,131 @@ class GlassMacro(ctk.CTk):
         self._roblox_windowless_since = 0.0
         log("Roblox closed - reopening Rivals")
         relaunch_roblox(self.place_id(), lambda m: log("  " + m))
-        for _ in range(int(RELAUNCH_WAIT * 2)):
-            if not self.running:
-                return True
-            time.sleep(0.5)
-        if self.running and focused():
+        self._chat_after_join = True
+        if self._wait_loaded(log, RELAUNCH_WAIT) and focused():
             self.rejoin_ffa(log)
         return True
+
+    def _open_if_closed(self, log):
+        """Start pressed with Roblox not open at all: open Rivals now (Start
+        means "play Rivals") instead of sitting "Paused" until the closed-
+        Roblox check reopens it 45 s later - which also needed Auto-reconnect
+        on. Then the normal start joins FFA from the hub. A Roblox that is
+        still starting up (running, no window yet) is left alone, and this
+        never counts as one of the hour's reopens. True if it opened it."""
+        if not self.running or roblox_hwnd() or roblox_running():
+            return False
+        log("Roblox isn't open - opening Rivals")
+        if not launch_roblox(self.place_id(), lambda m: log("  " + m)):
+            return False
+        t0 = time.time()
+        while (self.running and not roblox_hwnd()
+               and time.time() - t0 < RELAUNCH_WAIT):
+            time.sleep(1.0)
+        if not (self.running and roblox_hwnd()):
+            return True
+        # In this order (7 Dec): Roblox detected -> in front -> F11 ->
+        # wait for the hub -> the way into FFA (the normal start, after this).
+        log("  Roblox is up")
+        if self._front_for_start():
+            self._make_fullscreen(log, wait=START_FULLSCREEN_WAIT)
+            if self.running and roblox_fullscreen(roblox_hwnd()) is False:
+                # pressed too early to take: hand the try back, so the F11
+                # before the join still gets its full budget
+                self._fs = self._fresh_fs()
+                log("  still windowed - F11 again once Rivals has loaded")
+        log("  waiting for Rivals to load")
+        self._wait_loaded(log, RELAUNCH_WAIT, just_started=True)
+        return True
+
+    def _front_for_start(self):
+        """The new Roblox window just showed up: put it in front, waiting at
+        most START_FRONT_WAIT for that. You just pressed Start, so the first
+        try is right away even while you're using the PC (the normal start
+        does the same); the rest only once you leave the keys for
+        START_FRONT_IDLE. True if Roblox is in front."""
+        t0 = time.time()
+        tried = 0
+        while self.running and time.time() - t0 < START_FRONT_WAIT:
+            if focused():
+                return True
+            if not tried or (time.time() - tried >= 1.0
+                             and user_idle_seconds() >= START_FRONT_IDLE):
+                tried = time.time()
+                try:
+                    bring_roblox_front()
+                except Exception:
+                    pass
+            time.sleep(0.25)
+        return self.running and focused()
+
+    def _wait_loaded(self, log, most, just_started=False):
+        """After Roblox restarts or reconnects: wait until the hub is on
+        screen instead of a fixed time. A fixed 45 s walked the menu over a
+        screen still loading (all three tries failed, 30 Sep), and a fast
+        load sat idle. At most `most` seconds. True: go on and join. False:
+        stopped, already in a match, or a connection dialog is up - the run
+        deals with those itself.
+
+        just_started: you pressed Start with Roblox closed, so you asked for
+        Roblox - it goes in front once you leave the keys START_FRONT_IDLE,
+        and the log says when it can't look (not in front) or can't see the
+        hub yet, instead of waiting in silence."""
+        t0 = time.time()
+        fronted = float("-inf")
+        front_idle = START_FRONT_IDLE if just_started else KEEP_FRONT_IDLE
+        front_every = START_FRONT_EVERY if just_started else 15.0
+        away_since = 0.0
+        told_away = told_slow = False
+        while self.running:
+            waited = time.time() - t0
+            if waited >= most:
+                if most > 0:
+                    log(f"  still loading after {most:.0f}s - trying the "
+                        f"join anyway")
+                return True
+            # it restarted Roblox itself: put it in front if you're away (a
+            # new Roblox doesn't always take the front, and the join waited
+            # the whole time for it) - never while you're using the PC
+            if (waited >= min(RELOAD_LEAST, most) and not focused()
+                    and time.time() - fronted >= front_every
+                    and user_idle_seconds() >= front_idle):
+                fronted = time.time()
+                try:
+                    if bring_roblox_front():
+                        log("  brought the new Roblox to the front")
+                except Exception:
+                    pass
+            if waited >= min(RELOAD_LEAST, most) and focused():
+                away_since = 0.0
+                try:
+                    if at_hub():
+                        log(f"  loaded in {waited:.0f}s")
+                        time.sleep(LOAD_SETTLE)
+                        return True
+                    if self._picker_up_now() or find_reconnect():
+                        return False
+                except Exception:
+                    pass
+                if just_started and not told_slow and waited >= LOAD_SLOW:
+                    told_slow = True
+                    shot = None
+                    try:
+                        if self.sw_shots.get():
+                            shot = save_event_shot("loading")
+                    except Exception:
+                        pass
+                    log(f"  no hub on screen after {waited:.0f}s - still "
+                        f"waiting" + (f" (saved {shot})" if shot else ""))
+            elif just_started and waited >= min(RELOAD_LEAST, most):
+                away_since = away_since or time.time()
+                if (not told_away
+                        and time.time() - away_since >= START_AWAY_TELL):
+                    told_away = True
+                    log("  Roblox isn't the window in front - click on "
+                        "Roblox and it carries on")
+            time.sleep(1.0)
+        return False
 
     def _reopen_allowed(self, give_up):
         """Use up one of the ROBLOX_REOPENS_PER_HOUR restarts. Closed and
@@ -7894,11 +10388,59 @@ class GlassMacro(ctk.CTk):
         log(f"Roblox froze - the game picture hasn't moved for {mins} min, "
             f"restarting Roblox" + (f" - saved {shot}" if shot else ""))
         relaunch_roblox(self.place_id(), lambda m: log("  " + m))
-        for _ in range(int(RELAUNCH_WAIT * 2)):
-            if not self.running:
-                return True
-            time.sleep(0.5)
-        if self.running and focused():
+        self._chat_after_join = True
+        if self._wait_loaded(log, RELAUNCH_WAIT) and focused():
+            self.rejoin_ffa(log)
+        return True
+
+    def _stuck_check(self, log, stalled, st):
+        """Quiet for STALL_AFTER (nothing recognised): is the match even
+        running? The AI reads the match clock every STUCK_LOOK_EVERY. The
+        same time STUCK_SAME_READS reads running means an empty server
+        waiting for players; no clock at all for STUCK_NO_CLOCK means stuck
+        on some other screen. Either way: restart Roblox and join a fresh
+        FFA server, sharing the hourly restarts with closed and frozen.
+        True if it restarted."""
+        now = time.time()
+        if stalled < STALL_AFTER:
+            st["reads"], st["clock_at"] = [], now
+            return False
+        if now - st["at"] < STUCK_LOOK_EVERY or not self.sw_reconnect.get():
+            return False
+        if st["at"] and now - st["at"] > 3 * STUCK_LOOK_EVERY:
+            # it hasn't looked for a while (paused while you were away, or
+            # busy joining): that time proves nothing, so count afresh -
+            # coming back used to restart Roblox on the very first read
+            st["reads"], st["clock_at"] = [], now
+        st["at"] = now
+        try:
+            clock = read_match_clock()
+        except Exception:
+            clock = None
+        if clock:
+            st["clock_at"] = now
+        st["reads"] = (st["reads"] + [clock])[-STUCK_SAME_READS:]
+        frozen = (clock and len(st["reads"]) == STUCK_SAME_READS
+                  and len(set(st["reads"])) == 1)
+        lost = not clock and now - st["clock_at"] >= STUCK_NO_CLOCK
+        if not (frozen or lost):
+            return False
+        if not self._reopen_allowed(lambda: log(
+                "stuck again - not restarting Roblox again this hour")):
+            return False
+        if frozen:
+            why = (f"empty server - the match clock has sat at {clock} for "
+                   f"{STUCK_SAME_READS - 1} min, so the match isn't running")
+        else:
+            why = (f"stuck - no match on screen for "
+                   f"{int((now - st['clock_at']) / 60)} min")
+        st["reads"], st["clock_at"] = [], now
+        shot = save_event_shot("stuck") if self.sw_shots.get() else None
+        log(f"{why} - restarting Roblox to join another server"
+            + (f" - saved {shot}" if shot else ""))
+        relaunch_roblox(self.place_id(), lambda m: log("  " + m))
+        self._chat_after_join = True
+        if self._wait_loaded(log, RELAUNCH_WAIT) and focused():
             self.rejoin_ffa(log)
         return True
 
@@ -7910,11 +10452,9 @@ class GlassMacro(ctk.CTk):
     def _fullscreen_tick(self, log):
         """Press F11 if Roblox has sat in a window a while. Never blocks.
 
-        True when Roblox is fullscreen (or the switch is off), False while it
+        True when Roblox is fullscreen (always kept so), False while it
         is windowed, None when Roblox is not in front or cannot be read.
         """
-        if not self.sw_fullscreen.get():
-            return True
         fs = self._fs
         h = roblox_hwnd()
         if not h or not focused():
@@ -7995,18 +10535,34 @@ class GlassMacro(ctk.CTk):
         def picker_up():
             """The match started - every remaining click would hit a weapon."""
             try:
-                _sc, _p = find_random(self.cal, self.tile, self.threshold())
-                return _p is not None
+                return self._picker_up_now()
             except Exception:
                 return False
 
+        def gone():
+            """Stopped (F2), or Roblox isn't in front any more. Asked before
+            EVERY click: Stop used to let the join finish its clicks - about
+            ten seconds of clicking after the log said stopped."""
+            return not self.running or not focused()
+
         for attempt in range(1, REJOIN_TRIES + 1):
-            if not self.running or not focused():
+            if gone():
                 return False
             self._make_fullscreen(log)
-            if not self.running or not focused():
+            if gone():
                 return False
             if attempt > 1:
+                # the match clock showing = in a match (spectating, or the
+                # picker about to open): the menu isn't there to walk, and
+                # the run handles Join this game and the picker itself
+                try:
+                    clock = read_match_clock()
+                except Exception:
+                    clock = None
+                if clock:
+                    log(f"  already in a match (its clock says {clock}) - "
+                        f"not walking the menu again")
+                    return False
                 log(f"  join did not take - trying again ({attempt}/{REJOIN_TRIES})")
 
             if picker_up():
@@ -8017,45 +10573,115 @@ class GlassMacro(ctk.CTk):
             # on the remembered spot); anywhere else, the remembered spot
             seen = find_play_button()
             px, py = (int(round(seen[0])), int(round(seen[1]))) if seen else play
-            if not click(px, py, settle=1.6):
+            if gone() or not click(px, py, settle=1.6):
                 return False
             if picker_up():
                 log("  match started - stopping the join")
                 return True
+            if gone():
+                return False
             secs = self.ffa_scroll()
             log(f"  scrolling to the bottom ({secs:.0f}s)")
-            scroll_down_for(ffa[0], ffa[1], secs)
+            scroll_down_for(ffa[0], ffa[1], secs, stop=gone)
+            if gone():
+                return False
             time.sleep(0.8)
-            if picker_up():
-                log("  match started - stopping the join")
-                return True
-            log(f"  choosing Free For All ({FFA_CLICK_UP}px higher)")
-            if not click(ffa[0], ffa[1] - FFA_CLICK_UP, settle=1.6):
+            if gone():
                 return False
             if picker_up():
                 log("  match started - stopping the join")
                 return True
-            log(f"  clicking Play to join ({GO_CLICK_UP}px higher)")
-            if not click(go[0], go[1] - GO_CLICK_UP, settle=1.2):
+            # the AI reads the list; the remembered spot if it can't
+            try:
+                seen = find_ffa_title()
+            except Exception:
+                seen = None
+            if seen:
+                fx, fy = int(round(seen[0])), int(round(seen[1]))
+                log(f"  choosing Free For All - the AI read it at ({fx}, {fy})")
+            else:
+                fx, fy = ffa[0], ffa[1] - FFA_CLICK_UP
+                log(f"  choosing Free For All ({FFA_CLICK_UP}px higher)")
+            if gone() or not click(fx, fy, settle=1.6):
                 return False
+            if picker_up():
+                log("  match started - stopping the join")
+                return True
+            if gone():
+                return False
+            # the AI reads where Free For All led: the loading screen (no
+            # Play to press - a blind click there did nothing), or spectate,
+            # where the green Play sits under "Join this game!"
+            try:
+                after = read_after_ffa()
+            except Exception:
+                after = None
+            wait = REJOIN_CONFIRM
+            clicked_join = float("-inf")
+            if after and after[0] == "teleport":
+                log("  teleporting into the game - the AI saw it, "
+                    "no Play to press")
+                wait += REJOIN_TELEPORT_EXTRA
+            else:
+                jb = find_join_button()           # by colour, when it shows
+                spot = jb or (after[1] if after else None)
+                if spot:
+                    px, py = int(round(spot[0])), int(round(spot[1]))
+                    log(f"  clicking Play to join - the AI found it under "
+                        f"\"Join this game!\" at ({px}, {py})")
+                else:
+                    px, py = go[0], go[1] - GO_CLICK_UP
+                    log(f"  clicking Play to join ({GO_CLICK_UP}px higher)")
+                if gone() or not click(px, py, settle=1.2):
+                    return False
+                if spot:
+                    clicked_join = time.time()
 
             # did it actually land in a match?
-            log(f"  waiting {REJOIN_CONFIRM:.0f}s for the weapon picker")
-            end = time.time() + REJOIN_CONFIRM
-            while time.time() < end:
+            log(f"  waiting {wait:.0f}s for the weapon picker")
+            end = time.time() + wait
+            longer = False
+            joined_at = clicked_join
+            # Join clicks give the picker more time - up to this, so a Join
+            # button that never works can't keep the wait going for ever
+            join_cap = end + 2 * JOIN_PICKER_WAIT
+            while True:
+                if time.time() >= end:
+                    # still on the loading screen: walking the menu again
+                    # would only click on it, so give the teleport more time
+                    if longer:
+                        break
+                    try:
+                        still = read_after_ffa()
+                    except Exception:
+                        still = None
+                    if not (still and still[0] == "teleport"):
+                        break
+                    longer = True
+                    log("  still teleporting - waiting a bit longer")
+                    end = time.time() + REJOIN_TELEPORT_EXTRA
+                    continue
                 if not self.running or not focused():
                     return False
                 try:
-                    _sc, _p = find_random(self.cal, self.tile, self.threshold())
+                    _p = self._picker_up_now()
                 except Exception:
-                    _p = None
+                    _p = False
                 if _p:
                     log("  in a match")
                     return True
                 jb = find_join_button()
                 if jb:
-                    log("  landed in spectate - clicking Join this game")
-                    click(jb[0], jb[1], settle=1.5)
+                    if gone():
+                        return False
+                    if time.time() - joined_at >= JOIN_RECLICK_GAP:
+                        log("  landed in spectate - clicking Join this game")
+                        click(jb[0], jb[1], settle=1.5)
+                        joined_at = time.time()
+                        end = min(join_cap,
+                                  max(end, joined_at + JOIN_PICKER_WAIT))
+                    else:
+                        time.sleep(0.3)
                     continue
                 # jump only. At this point the loadout has not been chosen,
                 # so there is no weapon to fire - and if the join did not take
@@ -8077,7 +10703,12 @@ class GlassMacro(ctk.CTk):
             self.after_idle(self._apply_topmost)
             return
         if not self.cal:
-            self.log("calibrate first")
+            if ai_available():
+                self.log("Live test shows the saved setup, and there isn't "
+                         "one yet - press Start and the AI sets it up the "
+                         "first time the weapon picker opens")
+            else:
+                self.log("calibrate first")
             return
         if self.running:
             self.log("stop the macro first")
@@ -8125,18 +10756,33 @@ class GlassMacro(ctk.CTk):
             self._status("IDLE", MUTED)
             self.log("stopped")
             return
-        if not self.cal:
-            self.log("calibrate first")
-            return
-        if not self.cal.get("tab_offset"):
-            self.log("recalibrate - it now needs the loadout slot too, so it "
-                     "can get back to the weapons tab on its own")
-            return
-        dx, dy = self.cal["gl_offset"]
-        if max(abs(dx), abs(dy)) < 40:
-            self.log("calibration looks like the same tile twice - recalibrate, "
-                     "Random first then Grenade Launcher.")
-            return
+        # the AI is the default: with no usable setup the run reads the
+        # weapon picker itself. Only a PC without text recognition still
+        # needs the setup first.
+        ai = ai_available()
+        if not ai:
+            if not self.cal:
+                self.log("calibrate first")
+                return
+            if not self.cal.get("tab_offset"):
+                self.log("recalibrate - it now needs the loadout slot too, so "
+                         "it can get back to the weapons tab on its own")
+                return
+            dx, dy = self.cal["gl_offset"]
+            if max(abs(dx), abs(dy)) < 40:
+                self.log("calibration looks like the same tile twice - "
+                         "recalibrate, Random first then Grenade Launcher.")
+                return
+        if not self._ready():
+            learn = "none"
+        elif ai and not same_layout(self.cal.get("layout"), layout_tag()):
+            learn = "moved"
+        else:
+            learn = None
+        self._ai_learn = learn is not None
+        self._ai_learned_at = 0.0
+        self._held_wrong = 0
+        self._recheck_pick = False
         if self.watching:
             self.toggle_watch()
         if getattr(self, "_live_run", False):
@@ -8155,11 +10801,15 @@ class GlassMacro(ctk.CTk):
         self.session_start = time.time()
         self.n_picks = self.n_joins = 0
         self.n_recov = 0
+        self._chat_after_join = False
         self.val_picks.configure(text="0")
         self.val_joins.configure(text="0")
         self.val_recov.configure(text="0")
         self._status("RUNNING", GREEN)
         self.log(f"started - {self.keys['stop']} stops it")
+        if learn == "none":
+            self.log("AI setup: no weapon setup yet - the AI reads the weapon "
+                     "picker the first time it opens")
         self._worker = threading.Thread(target=self._run_worker, daemon=True)
         self._worker.start()
         try:
@@ -8177,7 +10827,14 @@ class GlassMacro(ctk.CTk):
         last_known = time.time()    # last time ANY detector recognised the screen
         last_stall_shot = 0.0
         last_join_shot = 0.0
+        run_t0 = time.time()
+        ai_ok = ai_available()
+        ai_state = {"at": 0.0, "told": 0.0, "peek": 0.0, "last": False}
+        stuck_state = {"at": 0.0, "reads": [], "clock_at": time.time()}
+        bad_picks = 0               # failed picks in a row, across pickers
+        held = None                 # the check of what's in your hands
         self._frame, self._frame_since, self._frame_at = None, 0.0, 0.0
+        self._open_if_closed(lambda m: self._ui(lambda mm=m: self.log(mm)))
 
         # Starting from the lobby is the normal case, so it joins by itself.
         # But "the picker is not up" does NOT mean "not in a match" - mid-round
@@ -8196,6 +10853,8 @@ class GlassMacro(ctk.CTk):
         wlog = lambda m: self._ui(lambda mm=m: self.log(mm))
         if self.running and focused():
             self._make_fullscreen(wlog)
+        if self.running and focused():
+            self._chat("start", wlog)
         if self.running and focused():
             if at_hub():
                 self._ui(lambda: self.log("in the hub - joining FFA"))
@@ -8252,7 +10911,11 @@ class GlassMacro(ctk.CTk):
                 last_known = time.time()
                 continue
 
-            if time.time() - beat > HEARTBEAT:
+            if time.time() - beat > HEARTBEAT and self._using_ai():
+                beat = time.time()
+                self._ui(lambda: self.log(
+                    "still running - the AI is waiting for the weapon picker"))
+            elif time.time() - beat > HEARTBEAT:
                 beat = time.time()
                 try:
                     sc, _p = find_random(self.cal, self.tile, self.threshold())
@@ -8294,6 +10957,7 @@ class GlassMacro(ctk.CTk):
                         f"at ({r[0]:.0f}, {r[1]:.0f})"
                         + (f" - saved {f}" if f else "")))
                     click(rc[0], rc[1], settle=1.0)
+                    self._chat_after_join = True
 
                     # Reconnect works; Retry does not. Rather than tell the two
                     # dialogs apart, see whether the click helped - if a dialog
@@ -8308,27 +10972,18 @@ class GlassMacro(ctk.CTk):
                         relaunch_roblox(
                             self.place_id(),
                             lambda m: self._ui(lambda mm=m: self.log("  " + mm)))
-                        for _ in range(int(RELAUNCH_WAIT * 2)):
-                            if not self.running:
-                                break
-                            time.sleep(0.5)
-                        if self.running and focused():
-                            self.rejoin_ffa(
-                                lambda m: self._ui(lambda mm=m: self.log(mm)))
+                        if self._wait_loaded(wlog, RELAUNCH_WAIT) \
+                                and focused():
+                            self.rejoin_ffa(wlog)
                         picked_at = 0.0
                         fails = 0
                         continue
-                    # rejoining takes a while; checking for the picker during
-                    # the load would just burn screenshots
-                    self._ui(lambda: self.log("  rejoining, waiting 25s"))
-                    for _ in range(50):
-                        if not self.running:
-                            break
-                        time.sleep(0.5)
-                    # reconnecting lands in the LOBBY, not the match
-                    if self.running and focused():
-                        self.rejoin_ffa(
-                            lambda m: self._ui(lambda mm=m: self.log(mm)))
+                    # reconnecting lands in the LOBBY, not the match: wait
+                    # until it shows, then join
+                    self._ui(lambda: self.log("  rejoining - waiting for the "
+                                              "hub to load"))
+                    if self._wait_loaded(wlog, RECONNECT_WAIT) and focused():
+                        self.rejoin_ffa(wlog)
                     picked_at = 0.0
                     fails = 0
                     continue
@@ -8379,6 +11034,38 @@ class GlassMacro(ctk.CTk):
                 except Exception as exc:
                     self._ui(lambda e=str(exc): self.log(
                         f"could not save a stall shot: {e}"))
+            if ai_ok and self._stuck_check(wlog, stalled, stuck_state):
+                picked_at = 0.0
+                fails = 0
+                last_known = time.time()
+                continue
+
+            if self._using_ai():
+                # no setup it trusts: the AI looks for the picker itself
+                try:
+                    got = self._ai_look(ai_state, wlog)
+                except Exception as exc:
+                    got = False
+                    if time.time() - ai_state["told"] > 60:
+                        ai_state["told"] = time.time()
+                        self._ui(lambda e=str(exc): self.log(
+                            f"AI setup: couldn't look at the screen ({e})"))
+                if got:
+                    last_picker = last_known = time.time()
+                    picked_at = 0.0
+                    fails = bad_picks = 0
+                    continue                # picks straight away, next look
+                if got is None:
+                    # a picker it couldn't read yet: hands off - no jump, no
+                    # click, either could land on a weapon
+                    last_picker = last_known = time.time()
+                    time.sleep(0.3)
+                    continue
+                # no picker: jump, so it respawns. No firing - no loadout
+                # has been chosen yet, and a click could hit a menu.
+                tap_space()
+                time.sleep(0.2)
+                continue
 
             try:
                 score, pos = find_random(self.cal, self.tile, self.threshold())
@@ -8391,17 +11078,41 @@ class GlassMacro(ctk.CTk):
                 # Only pick once per appearance - re-picking every loop would
                 # fight the menu while it animates away.
                 if time.time() - picked_at > REPICK_LOCKOUT:
+                    # a new pick, a new check. Not before: the menu still
+                    # sliding away after a pick would cancel that pick's check
+                    held = None
                     self._ui(lambda s=score: self.log(
                         f"picker up (match {s:.2f}) - choosing loadout"))
                     if self._pick(pos):
                         picked_at = time.time()
-                        fails = 0
+                        fails = bad_picks = 0
                         self._ui(lambda: self.log("  done, back to jumping"))
+                        # a few seconds on, the AI reads what's in your hands
+                        held = (self._held_start() if ai_ok
+                                and self._held_wrong < HELD_GIVE_UP else None)
+                        if self._chat_after_join:
+                            # back in Free For All after a disconnect
+                            self._chat_after_join = False
+                            time.sleep(CHAT_AFTER_PICK)
+                            if self.running and focused():
+                                self._chat("rejoin", wlog)
                     else:
                         # back off rather than retrying flat out. The old code
                         # logged hundreds of identical failures a minute and
                         # hammered the screen grab for nothing.
                         fails += 1
+                        bad_picks += 1
+                        if (ai_ok and bad_picks >= AI_RELEARN_FAILS
+                                and time.time() - self._ai_learned_at
+                                > AI_RELEARN_GAP):
+                            # the setup keeps missing: read the picker again
+                            # rather than keep failing the same way
+                            self._ai_learn = True
+                            bad_picks = fails = 0
+                            self._ui(lambda n=AI_RELEARN_FAILS: self.log(
+                                f"AI setup: {n} picks in a row failed - the AI "
+                                "reads the weapon picker again"))
+                            continue
                         wait = min(30.0, 2.0 * fails)
                         if fails in (1, 3, 6) or fails % 15 == 0:
                             self._ui(lambda f=fails, w=wait: self.log(
@@ -8416,6 +11127,41 @@ class GlassMacro(ctk.CTk):
                 # once rather than waiting out a timer from the last one.
                 picked_at = 0.0
                 fails = 0
+                if held and time.time() >= held["due"]:
+                    try:
+                        held = self._held_check(held, wlog)
+                    except Exception:
+                        held = None       # a check never stops the run
+                since = time.time() - max(last_picker, run_t0)
+                peek = (ai_ok and since > AI_PEEK_AFTER
+                        and time.time() - ai_state["peek"] > AI_PEEK_EVERY)
+                glanced = False
+                if (ai_ok and not peek and since > AI_GLANCE_AFTER
+                        and time.time() >= ai_state.get("glance", 0.0)):
+                    # a quick glance (0.15 s) with the built-in Random
+                    # picture: a picker the saved one no longer matches gets
+                    # the full AI look within seconds, not minutes - and no
+                    # shots fired into it meanwhile. A real event picker
+                    # scored 0.66 on the saved picture, 0.90 on this one.
+                    ai_state["glance"] = time.time() + AI_GLANCE_EVERY
+                    try:
+                        peek = glanced = (random_ref_quick(grab_gray())
+                                          >= PICKER_HINT_REF)
+                    except Exception:
+                        peek = False
+                if peek:
+                    # no picker matched for a while - is one open that the
+                    # saved pictures no longer recognise?
+                    ai_state["peek"] = time.time()
+                    try:
+                        if self._ai_peek(wlog):
+                            continue
+                    except Exception:
+                        pass
+                    if glanced:
+                        # the glance was wrong: don't pay for a full look
+                        # every 2 s on a screen that only looks like one
+                        ai_state["glance"] = time.time() + AI_GLANCE_BACKOFF
                 tap_space()
                 # only ever fires with the picker CLOSED, so a stray click can
                 # never land in the weapon menu
@@ -8459,6 +11205,32 @@ class GlassMacro(ctk.CTk):
         gy = pos[1] + self.cal["gl_offset"][1]
         time.sleep(SETTLE)
 
+        if self._recheck_pick and ai_available():
+            # the last pick left another weapon in your hands: the AI reads
+            # this picker before anything is clicked
+            self._recheck_pick = False
+            try:
+                spot = self._ai_recheck(pos, (gx, gy))
+            except Exception:
+                spot = None
+            if spot is None:
+                self._ui(lambda: self.log(
+                    "  AI check: couldn't read this picker - kept the setup"))
+            elif spot != (gx, gy):
+                self._ui(lambda a=spot, b=(gx, gy): self.log(
+                    f"AI check: the Grenade Launcher is at {a}, the setup "
+                    f"said {b} - setup fixed"))
+                gx, gy = spot
+            else:
+                # the pick was right, so the name read in your hands was the
+                # launcher's after all (a skin's own name, say) or misread.
+                # More checks this run could only warn about it again
+                self._held_wrong = HELD_GIVE_UP
+                self._ui(lambda: self.log(
+                    "  AI check: the setup still points at the Grenade "
+                    "Launcher - the name in your hands may be a skin's, so "
+                    "it stopped checking for this run"))
+
         if self.cal.get("_gl_tile") is None:
             self._ui(lambda: self.log(
                 "  cannot check the launcher - recalibrate to enable that"))
@@ -8476,6 +11248,8 @@ class GlassMacro(ctk.CTk):
                 self._ui(lambda s=score: self.log(
                     f"  launcher not in its spot (match {s:.2f}) - "
                     f"switching to the weapons tab"))
+                if not self.running or not focused():
+                    return False
                 click(tx, ty, settle=0.7)
                 score, real = verify_launcher(self.cal, (gx, gy),
                                               self.threshold())
@@ -8489,6 +11263,21 @@ class GlassMacro(ctk.CTk):
                     self._ui(lambda g=greal, s=gscore: self.log(
                         f"  launcher has MOVED - found at {g} (match {s:.2f})"))
                     score, real = gscore, greal
+            if real is None and ai_available():
+                # its picture is nowhere on the grid - a new skin, or an
+                # event moved the weapons. The AI reads the names instead, so
+                # this pick still goes through and the setup is fixed now,
+                # not after three failed picks.
+                try:
+                    fixed = self._ai_fix_launcher(pos)
+                except Exception:
+                    fixed = None
+                if fixed:
+                    real = fixed
+                    gx, gy = fixed
+                    self._ui(lambda g=fixed: self.log(
+                        f"AI setup: the launcher's picture changed - read its "
+                        f"name at {g} and updated the setup"))
             if real is None:
                 self._ui(lambda s=score: self.log(
                     f"  NOT the launcher there (match {s:.2f}) - not clicking"))
@@ -8505,10 +11294,14 @@ class GlassMacro(ctk.CTk):
         self._ui(lambda: self.log(
             f"  grenade launcher ({gx}, {gy})"
             + (f"  [nudged {nx:+d},{ny:+d}]" if (nx or ny) else "")))
+        if not self.running or not focused():
+            self._ui(lambda: self.log("  stopped - nothing clicked"))
+            return False
         if not click(gx, gy, settle=BETWEEN_CLICKS):
             self._ui(lambda: self.log("  CURSOR WOULD NOT MOVE - nothing clicked"))
             return False
         n = self.randoms()
+        prev = None                      # where the last Random click went
         for i in range(n):
             if not self.running or not focused():
                 self._ui(lambda: self.log("  interrupted part way through"))
@@ -8518,9 +11311,17 @@ class GlassMacro(ctk.CTk):
             dy = -self.nudge3() if i == 2 else 0
             self._ui(lambda i=i, n=n, dy=dy: self.log(
                 f"  random {i + 1}/{n}" + (f"  (up {-dy}px)" if dy else "")))
-            if not click(pos[0], pos[1] + dy, settle=BETWEEN_CLICKS):
+            # a Random on the very spot the last one was (the 2nd) has no
+            # move to wait out. The last one keeps the full wait, so nothing
+            # about what happens after the picker closes changes
+            spot = (pos[0], pos[1] + dy)
+            last = i == n - 1
+            if not click(spot[0], spot[1],
+                         settle=BETWEEN_CLICKS if last else RANDOM_GAP,
+                         move_settle=0.03 if spot == prev else None):
                 self._ui(lambda: self.log("  cursor would not move"))
                 return False
+            prev = spot
         return True
 
     def _close(self):
@@ -8566,6 +11367,14 @@ class GlassMacro(ctk.CTk):
 if __name__ == "__main__":
     if len(sys.argv) >= 5 and sys.argv[1] == "--finish-update":
         finish_update(sys.argv[2], sys.argv[3], sys.argv[4])
-    elif claim_single_instance():
-        rotate_log()
-        GlassMacro().mainloop()
+    else:
+        if len(sys.argv) >= 3 and sys.argv[1] == "--after":
+            # restarted from the Misc page: the old copy still holds the
+            # one-copy lock until it has closed
+            try:
+                _wait_for_exit(int(sys.argv[2]))
+            except (ValueError, OSError):
+                pass
+        if claim_single_instance():
+            rotate_log()
+            GlassMacro().mainloop()

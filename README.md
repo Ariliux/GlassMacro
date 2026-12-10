@@ -5,7 +5,7 @@
 <h1 align="center">GlassMacro</h1>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/Ariliux/GlassMacro?label=release&color=blue" alt="release"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/release-v1.3.0-blue" alt="release"></a>
   <a href="../../releases"><img src="https://img.shields.io/github/downloads/Ariliux/GlassMacro/total?label=downloads&color=blue" alt="downloads"></a>
   <a href="https://discord.gg/MZ5PTDCk9G"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2FMZ5PTDCk9G%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&suffix=%20members&label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Discord"></a>
 </p>
@@ -26,7 +26,11 @@ It got me the wrap, and I left it running for 10+ hours straight with no issues 
 ## What it does
 
 - **Picks your loadout.** Every time the weapon picker opens, it goes **Grenade Launcher**,
-  then **Random** for the other 3 slots.
+  then **Random** for the other 3 slots. Its AI reads the weapon picker by itself, so
+  there's nothing to set up.
+- **Checks every pick.** A few seconds after a pick, it reads the weapon in your hands. Not
+  the Grenade Launcher? It presses 1, and if that doesn't fix it, the AI reads the next
+  weapon picker and fixes where it clicks.
 - **Keeps playing.** Between rounds it jumps and fires, so it respawns by itself and skips
   the end screens.
 - **Gets back into games on its own:**
@@ -34,6 +38,7 @@ It got me the wrap, and I left it running for 10+ hours straight with no issues 
   - Stuck spectating? It presses Join.
   - Disconnected? It hits Reconnect, and if that doesn't work it restarts Roblox and rejoins.
 - **Keeps Roblox fullscreen.** If Roblox ends up in a window, it presses F11 for you.
+- **Opens Rivals for you.** Press Start with Roblox closed and it opens Rivals and joins Free For All.
 - **Recovers by itself.** If Roblox closes, crashes or gets stuck mid-run, it reopens Rivals
   and gets back into a match. It also keeps your PC from going to sleep, and your screen on, while it runs.
 - **Pauses when you tab out.** It only does anything while Rivals is the window in front, so
@@ -49,9 +54,12 @@ It got me the wrap, and I left it running for 10+ hours straight with no issues 
 - Windows display scaling up to **150%** on a 1080p screen (bigger screens can go higher:
   200% on 1440p, 300% on 4K). If yours is too high, the app pops up a warning that says what
   to set it to, in Settings → System → Display → **Scale**.
-- If you change your scaling or your screen later, redo the weapon setup once. The app
-  reminds you.
-- Roblox Rivals, obviously..
+- If you change your scaling or your screen later, the AI reads the weapon picker again by
+  itself. (Set it up by hand? Redo it once. The app reminds you.)
+- Roblox Rivals, obviously.. Roblox in **English** works best, because the AI reads the
+  words on the weapon picker. It knows "Random" and "Grenade Launcher" in about 10 other
+  languages too, but those haven't been tested yet. If it can't read yours, it tells you,
+  and you do the 30-second setup by hand.
 
 ## Installing it
 
@@ -68,9 +76,16 @@ below explains what to do.
 Your settings are saved in `%LOCALAPPDATA%\GlassMacro`. If you ever want it gone,
 delete `GlassMacro.exe` and that folder, and that's everything.
 
-## Setting it up (like 30 seconds, one time)
+## Setting it up
 
-The macro just needs to learn where your weapons are. Everything else is already set up.
+Nothing to do: press **Start**. The first time the weapon picker opens, the AI reads where
+**Random**, the **Grenade Launcher** and your first loadout slot are, saves that, and
+picks. (Want it read before you start? Open the weapon picker and press **Auto Setup** on
+the **Weapons** page.)
+
+### By hand (like 30 seconds, one time)
+
+Only if the AI can't read your weapon picker, or you'd rather do it yourself.
 
 1. In Rivals, open the **weapon picker**.
 2. In GlassMacro, press **I'm on the weapon picker · start setup**. The app walks you
@@ -82,7 +97,8 @@ The macro just needs to learn where your weapons are. Everything else is already
    3. your **first loadout slot** along the top
 
 Messed up? Press **Esc** to cancel and start again. If an event ever adds or removes
-weapons and the grid moves, hit **Redo setup** and do the same three hovers.
+weapons and the grid moves, the AI notices its picks missing and reads the picker again.
+Without the AI, hit **Redo setup** and do the same three hovers.
 
 ## Using it
 
@@ -108,14 +124,17 @@ weapons and the grid moves, hit **Redo setup** and do the same three hovers.
   scanning the download, it waits a few seconds instead of giving up.
 
 The other pages:
-- **Weapons**: the setup, **Redo setup**, and a **Live test** of the detection. Leave
-  **Match sensitivity** at 0.82 unless picks get skipped.
+- **Weapons**: **Auto Setup**, the setup by hand, **Redo setup**, and a **Live test** of
+  the detection. Leave **Match sensitivity** at 0.82 unless picks get skipped.
 - **Way back**: how it gets back into Free For All. It's built in, and you can teach it
   your own way if the menu ever changes.
 - **Discord**: optional alerts, see below.
-- **Settings**: turn off **Keep Roblox fullscreen**, **Reconnect automatically** or
-  **Save screenshots**, change your **Hotkeys**, and open the data folder, which has the
-  log and the pictures it saves.
+- **Settings**: **Auto detect preset** checks your screen and scaling in one click. You can
+  also turn off **Reconnect automatically** or **Save screenshots** (Roblox is always kept
+  fullscreen), change your **Hotkeys**, and open the data folder, which has the log and the
+  pictures it saves.
+- **Misc**: themes, fonts, and chat messages it can say in Rivals when a run starts or
+  after it rejoins.
 - **About**: the version, **Check for updates**, and every keyboard shortcut.
 
 ## Discord alerts

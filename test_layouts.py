@@ -146,6 +146,15 @@ for p in spect:
     ok = bool(got) and 0.55 * img.shape[1] < got[0] < 0.63 * img.shape[1] and 0.62 * 1080 < got[1] < 0.69 * 1080
     check(ok, f"spectate {name}: Join found at {None if not got else (round(got[0]), round(got[1]))}")
     check(not G.at_hub(), f"spectate {name}: not taken for the hub")
+    if G.ocr_engine() is not None:
+        r = G.read_after_ffa(cv2.imread(p))
+        check(bool(got) and r and r[0] == "join" and abs(r[1][0] - got[0]) <= 15
+              and abs(r[1][1] - got[1]) <= 25,
+              f"spectate {name}: the AI reads Join this game! and puts Play at "
+              f"{r and r[1] and (round(r[1][0]), round(r[1][1]))}")
+if G.ocr_engine() is not None:
+    r = G.read_after_ffa(cv2.imread(os.path.join(LAY, "4_ffa_screen_1920x1080_full.png")))
+    check(r == ("teleport", None), f"the fullscreen one: the AI reads Teleporting {r}")
 
 # ---- 4. the death screen's Respawn is not Join, and not Play ------------------------------
 for name in ("1707x960", "1536x960", "1280x800", "1863x780", "1720x720"):

@@ -259,6 +259,8 @@ app._popup.open = False
 G.screen_size = lambda: (1920, 1080)
 app._popup.last = 0.0
 _FakeNotifier.shown.clear()
+real_ai = G.ai_available
+G.ai_available = lambda: False      # a PC without text recognition: old way
 kept_cal = app.cal
 app.cal = dict(kept_cal or {}, layout=[1920, 1080])
 G.display_scaling = lambda: 100
@@ -283,6 +285,22 @@ before = app.txt._textbox.get("1.0", "end").count("weapon setup was made")
 app._warn_display()
 check(app.txt._textbox.get("1.0", "end").count("weapon setup was made") == before,
       "a setup MADE at 150% is fine at 150%")
+
+# with the AI (the default): no pop-up, no "redo" - the next run reads it
+G.ai_available = lambda: True
+app.cal = dict(kept_cal or {}, layout=[1920, 1080])
+app._popup.last = 0.0
+_FakeNotifier.shown.clear()
+before = app.txt._textbox.get("1.0", "end").count("AI setup: the screen changed")
+app._warn_display()
+app.update()
+wait_for(1)
+check(app.txt._textbox.get("1.0", "end").count("AI setup: the screen changed")
+      == before + 1, "AI: a changed screen says the AI reads the picker again")
+check(app._state_title == "Screen changed",
+      f"...the card says 'Screen changed' ({app._state_title!r})")
+check(not _FakeNotifier.shown, f"...and no pop-up ({_FakeNotifier.shown})")
+G.ai_available = real_ai
 app.cal = kept_cal
 G.display_scaling, G.screen_size = real_scaling, real_size
 

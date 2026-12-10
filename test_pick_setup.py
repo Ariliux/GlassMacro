@@ -62,8 +62,12 @@ world = {}
 calls = []
 
 
-def fake_click(x, y, settle=0.0):
+timing = []                                # (spot, settle, move_settle) per click
+
+
+def fake_click(x, y, settle=0.0, move_settle=None):
     calls.append(("click", (x, y)))
+    timing.append(((x, y), settle, move_settle))
     if (x, y) == TAB:
         world["tab"] = "weapons"
     return True
@@ -85,6 +89,7 @@ def fake_grid(cal, random_pos, threshold):
     return (score, where) if score >= threshold else (score, None)
 
 
+REAL_CLICK = G.click
 G.click, G.verify_launcher, G.find_launcher_in_grid = fake_click, fake_verify, fake_grid
 app.cal = {"gl_offset": [SPOT[0] - RANDOM[0], SPOT[1] - RANDOM[1]],
            "tab_offset": [158, -146], "randoms": 3, "nudge3": 20,
@@ -96,6 +101,7 @@ def pick(tab, launcher, threshold="0.82", **extra):
     world.clear()
     world.update(tab=tab, launcher=launcher, **extra)
     calls.clear()
+    timing.clear()
     logs.clear()
     app.e_thresh.delete(0, "end")
     app.e_thresh.insert(0, threshold)
@@ -141,6 +147,48 @@ check(ok and ("grid", 0.9) in calls and clicks()[1] == MOVED,
 ok = pick("utility", MOVED, lookalike=(0.99, TRIPMINE), grid=(0.10, None))
 check(not ok and TRIPMINE not in clicks(),
       "even a perfect look-alike on another tab is never clicked")
+
+# ---- 1b. 1.3.0: faster Random clicks -------------------------------------------
+ok = pick("weapons", SPOT)
+rnd = timing[1:]
+check(ok and timing[0][1] == G.BETWEEN_CLICKS and timing[0][2] is None,
+      "the launcher click keeps its full wait")
+check([t[1] for t in rnd] == [G.RANDOM_GAP, G.RANDOM_GAP, G.BETWEEN_CLICKS]
+      and G.RANDOM_GAP < G.BETWEEN_CLICKS,
+      f"Randoms 1-2 wait {G.RANDOM_GAP}s, the LAST keeps {G.BETWEEN_CLICKS}s "
+      f"(after-pick timing unchanged): {[t[1] for t in rnd]}")
+check([t[2] for t in rnd] == [None, 0.03, None],
+      f"only the 2nd (same spot) skips the move pause; the 1st (from the "
+      f"launcher) and the 3rd (20 px up) keep it: {[t[2] for t in rnd]}")
+app.cal["nudge3"] = 0
+ok = pick("weapons", SPOT)
+check(ok and [t[2] for t in timing[1:]] == [None, 0.03, 0.03],
+      "nudge3 = 0: the 3rd Random is on the same spot too, so it skips it as well")
+app.cal["nudge3"], app.cal["randoms"] = 20, 4
+ok = pick("weapons", SPOT)
+check(ok and [t[2] for t in timing[1:]] == [None, 0.03, None, None]
+      and [t[1] for t in timing[1:]][-1] == G.BETWEEN_CLICKS,
+      "4 Randoms: the 4th moves back down from the nudged 3rd, so it keeps the pause")
+app.cal["randoms"] = 3
+
+# click() itself: move_settle replaces MOVE_SETTLE, default unchanged
+naps_c = []
+saved = (G.move_to, G.nudge_in_place, G._send, G.time.sleep)
+G.move_to = lambda x, y, tries=60: True
+G.nudge_in_place = lambda: None
+G._send = lambda inp: None
+G.time.sleep = lambda s: naps_c.append(s)
+try:
+    REAL_CLICK(10, 10, settle=0.3)
+    default_naps = list(naps_c)
+    naps_c.clear()
+    REAL_CLICK(10, 10, settle=0.3, move_settle=0.03)
+    short_naps = list(naps_c)
+finally:
+    G.move_to, G.nudge_in_place, G._send, G.time.sleep = saved
+check(default_naps[0] == G.MOVE_SETTLE and short_naps[0] == 0.03
+      and default_naps[-1] == short_naps[-1] == 0.3,
+      f"click(): MOVE_SETTLE by default, move_settle when given ({default_naps} / {short_naps})")
 
 # ---- 2. setup: a held key, or the same tile twice ------------------------------
 naps = []

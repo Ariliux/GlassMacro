@@ -3,5 +3,13 @@ keyboard==0.13.5
 numpy==2.4.3
 opencv-python==4.13.0.92
 pillow==12.1.1
+# Auto setup reads the weapon picker with Windows' own text recognition
+winrt-runtime==4.2.1
+winrt-Windows.Foundation==4!10.0.28000.2957
+winrt-Windows.Foundation.Collections==4!10.0.28000.2957
+winrt-Windows.Globalization==4!10.0.28000.2957
+winrt-Windows.Graphics.Imaging==4!10.0.28000.2957
+winrt-Windows.Media.Ocr==4!10.0.28000.2957
+winrt-Windows.Storage.Streams==4!10.0.28000.2957
 # only needed to build the exe
 pyinstaller==6.22.3
