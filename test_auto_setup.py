@@ -271,13 +271,13 @@ if reads and have_shots:
           and cal["randoms"] == 2 and cal["nudge3"] == 17
           and cal["gl_nudge"] == [1, -2] and cal["place_id"] == "17625359962",
           "the way back and the tweaks are kept, not wiped")
-    tile = cv2.imread(G.TEMPLATE_PATH, cv2.IMREAD_GRAYSCALE)
+    tile = G.read_gray(G.TEMPLATE_PATH)
     score, pos = G.find_random(app.cal, tile, 0.82, shot=G._virt(
         cv2.cvtColor(pic, cv2.COLOR_BGR2GRAY)))
     check(tile.shape == (110, 110) and score > 0.99 and off(pos, (637, 480)) <= 2,
           f"the saved Random picture finds Random again, right on its spot "
           f"({score:.3f} at {pos})")
-    gl = cv2.imread(G.GL_TEMPLATE_PATH, cv2.IMREAD_GRAYSCALE)
+    gl = G.read_gray(G.GL_TEMPLATE_PATH)
     check(gl is not None and gl.std() > G.SETUP_PLAIN,
           "the saved launcher picture is the tile, not background")
     text = log_text()
@@ -291,6 +291,21 @@ if reads and have_shots:
     check(not app.calibrating and bar.enabled and app.AUTO_TEXT in bar.text
           and app.btn_cal.cget("state") == "normal",
           "then everything is back to normal")
+    opened = []
+    G.os.startfile = lambda p, *a, **k: opened.append(p)
+    app._show_cal()
+    app.update()
+    check(app.lnk_ai_pic.winfo_manager() == "pack",
+          "1.3.1: after an AI setup, the Weapons page links to what the AI saw")
+    app._open_ai_picture()
+    check(opened == [G.AUTO_SHOT_PATH], "...and the link opens that picture")
+    G.os.startfile = lambda *a, **k: None
+    os.replace(G.AUTO_SHOT_PATH, G.AUTO_SHOT_PATH + ".away")
+    app._show_cal()
+    app.update()
+    check(not app.lnk_ai_pic.winfo_manager(),
+          "...no picture on this PC -> no link")
+    os.replace(G.AUTO_SHOT_PATH + ".away", G.AUTO_SHOT_PATH)
 
     # a screen without the picker: nothing saved, says why
     before = open(G.CAL_PATH, encoding="utf-8").read()
@@ -329,6 +344,10 @@ app.update()
 check(app.cal.get("ffa_path") == [[1, 2], [3, 4], [5, 6]]
       and app.cal.get("randoms") == 4 and "auto" not in app.cal,
       "redoing the normal setup keeps the way back and the random count")
+app._show_cal()
+app.update()
+check(not app.lnk_ai_pic.winfo_manager(),
+      "1.3.1: a setup made by hand has no 'See what the AI saw' link")
 
 # 1.3.0 bug hunt: an AI setup mid-run that has notes says the notes, not
 # ALSO "clear and easy to spot"

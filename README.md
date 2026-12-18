@@ -5,9 +5,16 @@
 <h1 align="center">GlassMacro</h1>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="https://img.shields.io/badge/release-v1.3.0-blue" alt="release"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/release-v1.3.1-blue" alt="release"></a>
   <a href="../../releases"><img src="https://img.shields.io/github/downloads/Ariliux/GlassMacro/total?label=downloads&color=blue" alt="downloads"></a>
   <a href="https://discord.gg/MZ5PTDCk9G"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2FMZ5PTDCk9G%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&suffix=%20members&label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Discord"></a>
+</p>
+
+<p align="center">
+  <a href="../../releases/latest"><b>Download</b></a> ·
+  <a href="#setting-it-up"><b>Set it up</b></a> ·
+  <a href="#if-something-goes-wrong"><b>Problems?</b></a> ·
+  <a href="https://discord.gg/MZ5PTDCk9G"><b>Discord</b></a>
 </p>
 
 <p align="center">
@@ -57,9 +64,12 @@ It got me the wrap, and I left it running for 10+ hours straight with no issues 
 - If you change your scaling or your screen later, the AI reads the weapon picker again by
   itself. (Set it up by hand? Redo it once. The app reminds you.)
 - Roblox Rivals, obviously.. Roblox in **English** works best, because the AI reads the
-  words on the weapon picker. It knows "Random" and "Grenade Launcher" in about 10 other
-  languages too, but those haven't been tested yet. If it can't read yours, it tells you,
-  and you do the 30-second setup by hand.
+  words on the weapon picker. It also knows "Random" and "Grenade Launcher" in Spanish,
+  Portuguese, French, German, Italian, Turkish, Indonesian, Polish, Vietnamese, Dutch,
+  Russian, Japanese, Korean, Chinese, Thai and Arabic, but those haven't been tested on a
+  real screen yet. (Russian and the languages after it need Windows' text reader for that
+  language, which comes with the language.) If it can't read yours, it tells you, and you
+  do the 30-second setup by hand.
 
 ## Installing it
 
@@ -118,14 +128,15 @@ Without the AI, hit **Redo setup** and do the same three hovers.
   rejoins and a chart of the last 14 days.
 - **Activity** lists what happened in plain English, newest first, and can be filtered to
   just loadouts or problems. **Log** has every detail, which helps with bug reports.
-- **It updates itself.** When a new version is out, it asks if you want to update. Click
-  **Yes** and it downloads the update, closes, updates and opens again. Your weapon setup,
-  settings and stats stay. It never asks in the middle of a run, and if Windows is still
+- **It updates itself.** When a new version is out, it asks if you want to update and
+  shows what's new in it. Click **Yes** and it downloads the update, closes, updates and
+  opens again. Your weapon setup, settings and stats stay. It never asks in the middle of a run, and if Windows is still
   scanning the download, it waits a few seconds instead of giving up.
 
 The other pages:
 - **Weapons**: **Auto Setup**, the setup by hand, **Redo setup**, and a **Live test** of
-  the detection. Leave **Match sensitivity** at 0.82 unless picks get skipped.
+  the detection. **See what the AI saw** opens the picture of the weapon picker the AI read,
+  with what it found circled. Leave **Match sensitivity** at 0.82 unless picks get skipped.
 - **Way back**: how it gets back into Free For All. It's built in, and you can teach it
   your own way if the menu ever changes.
 - **Discord**: optional alerts, see below.
@@ -214,11 +225,25 @@ nothing you download ever should.
   - The pictures it saves stay in your data folder. They're never uploaded anywhere,
     including to Discord.
 
+## If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| "Windows protected your PC" when you open it | Click **More info**, then **Run anyway**. [More about warnings](#if-windows-or-your-antivirus-warns-you) |
+| Nothing happens after Start | Click into Rivals. It only plays while Rivals is the window in front, and pauses while you're tabbed out. |
+| The log says the AI can't read the weapon picker | Roblox is probably in a language it doesn't know yet. Do the [30-second setup by hand](#by-hand-like-30-seconds-one-time) on the **Weapons** page. |
+| It picks the wrong weapon | On the **Weapons** page, press **Auto Setup**, then open the weapon picker in Rivals and press **F8**. Or press **Redo setup** to do it by hand. |
+| It doesn't get into Free For All from the hub | **Settings** → **Auto detect preset** checks your screen, Windows scaling and the way into FFA, and tells you what to fix. |
+| It typed something in chat | That's the message after a disconnect. Change it or turn it off on the **Misc** page. |
+| It restarted Roblox by itself | It does that when Roblox froze, disconnected, or a match froze and never started, at most 3 times an hour. Turn off **Reconnect automatically** in **Settings** if you don't want it. |
+| An update didn't install | It opens the download page instead. Download `GlassMacro.exe` and put it where the old one was. Your setup and stats stay. |
+
 ## Found a bug?
 
-Open an [issue](../../issues) and tell me what happened. Attaching your `log.txt`
-(Settings → **Open data folder**) helps a ton, and so do the pictures in the `events`
-folder, since they show exactly what the macro saw.
+Press **Report a bug** (on the Log page, or Settings → Files). It copies your version,
+screen, scaling and the end of your log (with your Windows name taken out), then opens
+a new [issue](../../issues): press Ctrl+V in it and say what happened. The pictures in
+the `events` folder help too, since they show exactly what the macro saw.
 
 ## Building it yourself
 

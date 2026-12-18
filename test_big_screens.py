@@ -188,8 +188,8 @@ check(tuple(cursor) == (700, 400), "1920x1080: no scaling at all")
 os.makedirs(os.path.dirname(G.CAL_PATH), exist_ok=True)
 rng = np.random.default_rng(7)
 tile = rng.integers(0, 255, (147, 147), dtype=np.uint8)
-cv2.imwrite(G.TEMPLATE_PATH, tile)
-cv2.imwrite(G.GL_TEMPLATE_PATH, tile)
+G.write_png(G.TEMPLATE_PATH, tile)
+G.write_png(G.GL_TEMPLATE_PATH, tile)
 old = {"screen": [2560, 1440], "anchor_offset": [73, 73], "gl_offset": [400, 200],
        "tab_offset": [-120, -480], "ffa_path": [[1280, 1181], [1279, 1019],
                                                 [1496, 1004]],
@@ -214,7 +214,7 @@ check(cal2["gl_offset"] == [300, 150] and t2.shape == (110, 110),
       "loading it again changes nothing")
 with open(G.CAL_PATH, "w", encoding="utf-8") as fh:
     json.dump(dict(old, screen=[1920, 1080]), fh)
-cv2.imwrite(G.TEMPLATE_PATH, tile)
+G.write_png(G.TEMPLATE_PATH, tile)
 cal3, t3 = G.load_cal()
 check(cal3["gl_offset"] == [400, 200] and t3.shape == (147, 147),
       "a 1080p setup is never touched")

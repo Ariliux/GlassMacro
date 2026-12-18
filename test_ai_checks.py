@@ -43,6 +43,11 @@ G.WarningPopup = type("P", (), {"last": 0.0, "open": False,
                                 "show": lambda *a, **k: "ok"})
 G._send = lambda inp: None                # no real input, ever
 G.os.startfile = lambda *a, **k: None
+# Roblox counts as open whatever this PC is doing: really closed, Start
+# sat out its 2-minute wait for Roblox (and the timing checks failed)
+G.roblox_hwnd = lambda: 123
+G.roblox_running = lambda: True
+G.relaunch_roblox = lambda *a, **k: None   # never close the real one
 G.keep_awake = lambda *a, **k: None
 
 assert G.DATA_DIR.startswith(os.environ["LOCALAPPDATA"]), G.DATA_DIR

@@ -122,7 +122,9 @@ check("char_keys(ch, caps_lock_on())" in open(
       "typing reads the real Caps Lock")
 SENT.clear()
 G.type_char("x")
-check(len(SENT) == 2 and SENT[0].type == G.INPUT_KEYBOARD,
+# 2 key events, or 4 with Shift when this PC's Caps Lock happens to be on
+check(len(SENT) == len(G.char_keys("x", G.caps_lock_on()))
+      and SENT[0].type == G.INPUT_KEYBOARD,
       "type_char sends through SendInput (here: the fake)")
 
 # ---- themes -------------------------------------------------------------------

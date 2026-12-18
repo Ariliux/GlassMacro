@@ -151,6 +151,10 @@ press("F6")
 check(app.keys["setup"] == "F6"
       and any("press F6" in lbl.cget("text") for lbl, _ in app._keyed_widgets),
       "the setup key changes the setup texts too")
+how = [app.lbl_auto_how, app.lbl_cal_how, *app.lbl_wp_how]
+check(all("F6" in lbl.cget("text") and "F8" not in lbl.cget("text")
+          for lbl in how),
+      "1.3.1: the how-to lines under the setup buttons say the new key too")
 check(press("F7") is None and app.keys["stop"] == "F2",
       "keys pressed when nothing is waiting change nothing")
 

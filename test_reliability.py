@@ -342,7 +342,7 @@ check(not stk(100, "3:13") and not stk(200, "3:13") and st["reads"] == []
       "not quiet for 5 minutes: the clock isn't even read")
 check(not stk(301, "3:13") and not stk(361, "3:13") and stk(421, "3:13")
       and len(launched) == count + 1
-      and any("empty server" in m and "3:13" in m for m in logs),
+      and any("frozen match" in m and "3:13" in m for m in logs),
       "quiet, and the match clock sat at 3:13 for 2 min: restarts Roblox "
       "to join another server")
 run = ["2:30", "1:30", "0:30", "3:10", "2:10", "1:10", "0:10", "3:05", "2:05"]

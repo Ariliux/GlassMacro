@@ -109,6 +109,53 @@ info = G.release_info()
 check(info["exe"] and info["zip"] is None and len(G.update_sources(info)) == 1,
       "1.2.2: a release with ONLY the exe still updates (the zip can go later)")
 
+# ---- 1.3.1: the release notes come along, and one release can be read by tag
+noted = dict(good, body="**Big one.**\r\n\r\nDownload **`GlassMacro.exe`** below.\r\n\r\n"
+                        "### AI\r\n- **AI Pick Check:** reads your weapon\r\n"
+                        "- See [the guide](https://example.com) and <a href=\"https://evil.example\">this</a>\r\n\r\n"
+                        "### Which file to download\r\n- GlassMacro.exe\r\n\r\nFound a bug? Tell us")
+asked_urls = []
+
+
+def urlopen_noted(req, timeout=None):
+    asked_urls.append(req.full_url)
+    return io.BytesIO(json.dumps(noted).encode())
+
+
+urllib.request.urlopen = urlopen_noted
+info = G.release_info()
+check(info["notes"].startswith("**Big one.**") and asked_urls[-1] == G.LATEST_API,
+      "1.3.1: the newest release's notes are read with it (same one request)")
+info = G.release_info(tag="1.3.1")
+check(asked_urls[-1].endswith("/releases/tags/v1.3.1") and info["version"] == "9.9.9",
+      "1.3.1: one release can be read by its tag (for 'what's new' after an update)")
+text = G.notes_text(info["notes"])
+check(text.splitlines()[0] == "Big one." and "\u2022 AI Pick Check: reads your weapon" in text
+      and "AI" in text.splitlines() and "Download" not in text
+      and "Which file" not in text and "Found a bug" not in text,
+      f"1.3.1: the notes become plain text - headings, \u2022 bullets, no Markdown marks, "
+      f"no download / bug-report lines")
+check("<a" not in text and "the guide" in text and "example.com" not in text,
+      "1.3.1: links lose their address, and no link from the notes can sneak into the pop-up")
+long_notes = "### AI\n" + "\n".join(f"- line {i} " + "x" * 60 for i in range(40)) + "\n### App\n- y"
+cut = G.notes_text(long_notes)
+check(len(cut.splitlines()) <= G.NOTES_MAX_LINES + 1 and cut.endswith("\u2026")
+      and len(cut) <= G.NOTES_MAX_CHARS + 2,
+      f"1.3.1: long notes are cut to fit a screen ({len(cut.splitlines())} lines), ending in \u2026")
+heady = "- a\n### Two\n" + "\n".join("- " + "z" * 90 for _ in range(30))
+cut = G.notes_text(heady, max_lines=2)
+check(cut.splitlines() == ["\u2022 a", "\u2026"],
+      f"1.3.1: a cut never ends on a heading with nothing under it ({cut.splitlines()})")
+check(G.notes_text("") == "" and G.notes_text(None) == ""
+      and G.notes_text("### Which file to download\n- x") == "",
+      "1.3.1: no notes -> nothing to show")
+huge = dict(good, body="a" * 50000)
+fake_api(huge)
+check(len(G.release_info()["notes"]) == G.NOTES_READ_MAX, "1.3.1: huge notes are capped")
+check(G._own_page("https://github.com/Ariliux/GlassMacro/releases/tag/v1.3.1")
+      and not G._own_page("https://evil.example/x") and not G._own_page(None),
+      "1.3.1: the pop-up's GitHub link only ever points at this repo")
+
 urllib.request.urlopen = REAL_URLOPEN
 G.release_info = lambda *a, **k: None   # the app's background check stays offline
 
@@ -484,6 +531,85 @@ opened.clear()
 run_update({"version": "9.9.13", "page": G.RELEASES_URL, "zip": None, "sha256": None,
             "exe": None, "exe_sha256": None}, wait=0.5)
 check(not launched and opened, "1.2.2: a release with neither file -> the release page")
+# ---- 1.3.1: the update pop-up shows the notes; "what's new" after updating ----
+asked = []
+real_ask = G.ask_to_update
+G.ask_to_update = lambda *a, **k: asked.append(a) or "no"
+app._update_info = {"version": "9.9.20", "page": G.RELEASES_URL,
+                    "notes": "### AI\n- **Faster** picks", "zip": None, "sha256": None}
+app._update_asked = False
+app._updating = False
+app.running = False
+app._ask_update()
+end = time.time() + 3
+while not asked and time.time() < end:
+    drain(0.1)
+drain(0.3)
+check(asked and asked[0][0] == "9.9.20" and asked[0][1] == "AI\n\u2022 Faster picks"
+      and asked[0][2] == G.RELEASES_URL,
+      f"1.3.1: the update pop-up gets the version's notes as plain text ({asked[:1]})")
+G.ask_to_update = real_ask
+
+shown, tags = [], []
+real_show, real_info = G.show_whats_new, G.release_info
+G.show_whats_new = lambda v, n, page=None, **k: shown.append((v, n, page)) or "ok"
+G.release_info = lambda *a, **k: tags.append(k.get("tag")) or {
+    "version": G.APP_VER, "page": G.RELEASES_URL, "notes": "### App\n- **New** pop-up"}
+
+
+def updated_start(running=False, old="1.3.0", popup_open=False, wait=1.0, during=None):
+    shown.clear()
+    os.makedirs(G.UPDATE_DIR, exist_ok=True)
+    with open(os.path.join(G.UPDATE_DIR, "updated.txt"), "w", encoding="utf-8") as fh:
+        fh.write(old)
+    app.running = running
+    if not hasattr(app, "_popup"):
+        app._popup = G.WarningPopup()
+    app._popup.open = popup_open
+    app._after_update()
+    if during:
+        drain(0.4)
+        during()
+    drain(wait)
+    app.running = False
+    app._popup.open = False
+
+
+updated_start()
+check(shown == [(G.APP_VER, "APP\n\u2022 New pop-up", G.RELEASES_URL)]
+      and tags[-1] == G.APP_VER,
+      f"1.3.1: the first start after an update shows what's new in v{G.APP_VER}, read by its tag")
+updated_start()
+check(len(shown) == 1, "...and it is checked per update (the flag file), not every start")
+app._after_update()
+drain(0.5)
+check(len(shown) == 1, "...a normal start after that shows nothing")
+G.WHATS_NEW_WAIT = 0.6
+updated_start(popup_open=True)
+check(not shown, "1.3.1: while another pop-up stays up, what's new waits (then gives up)")
+G.WHATS_NEW_WAIT = 5.0
+updated_start(popup_open=True, wait=1.5,
+              during=lambda: setattr(app._popup, "open", False))
+check(len(shown) == 1, "...and shows right after the other pop-up (the screen check) closes")
+G.WHATS_NEW_WAIT = 60.0
+updated_start(running=True)
+check(not shown, "1.3.1: a run already going is never interrupted by what's new")
+updated_start(old="1.3.1")
+check(not shown, "1.3.1: coming from 1.3.1 or newer (whose pop-up showed the notes) "
+                 "it isn't shown twice")
+updated_start(old="garbage")
+check(len(shown) == 1, "...an unreadable old version still gets it")
+n_tags = len(tags)
+app.settings["check_updates"] = False
+updated_start()
+app.settings["check_updates"] = True
+check(not shown and len(tags) == n_tags,
+      "1.3.1: update checks turned off -> what's new doesn't even contact GitHub")
+G.release_info = lambda *a, **k: None
+updated_start()
+check(not shown, "1.3.1: no network / no notes -> no pop-up, nothing else changes")
+G.show_whats_new, G.release_info = real_show, lambda *a, **k: None
+
 del sys.frozen
 app.destroy()
 shutil.rmtree(WORK, ignore_errors=True)

@@ -36,6 +36,11 @@ G.WarningPopup = type("P", (), {"last": 0.0, "open": False,
                                 "show": lambda *a, **k: "ok"})
 G._send = lambda inp: None                # no real input, ever
 G.os.startfile = lambda *a, **k: None
+# Roblox counts as open whatever this PC is doing: really closed, Start
+# sat out its 2-minute wait for Roblox (and the timing checks failed)
+G.roblox_hwnd = lambda: 123
+G.roblox_running = lambda: True
+G.relaunch_roblox = lambda *a, **k: None   # never close the real one
 G.keep_awake = lambda *a, **k: None
 
 assert G.DATA_DIR.startswith(os.environ["LOCALAPPDATA"]), G.DATA_DIR
@@ -367,7 +372,7 @@ check(ok and any(off(c, LAUNCHER) <= 12 for c in picks),
 check(logged("AI setup: the launcher's picture changed")
       and not logged("NOT the launcher there"),
       "...says the AI fixed it, no skipped pick")
-fresh = cv2.imread(G.GL_TEMPLATE_PATH, cv2.IMREAD_GRAYSCALE)
+fresh = G.read_gray(G.GL_TEMPLATE_PATH)
 check(app.cal.get("_gl_tile") is not None
       and not np.array_equal(app.cal["_gl_tile"], noise) and fresh is not None,
       "...and saved the launcher's new picture for the next picks")

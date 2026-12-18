@@ -38,7 +38,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 import keyboard
 
-APP_NAME, APP_VER = "GlassMacro", "1.3.0"
+APP_NAME, APP_VER = "GlassMacro", "1.3.1"
 
 # Calibration lives in AppData, never beside the exe: a PyInstaller onefile
 # build unpacks to a temp folder that is deleted on exit, so anything saved
@@ -150,10 +150,59 @@ def save_cal(cal):
     a numpy array, so a plain json.dump throws PART WAY THROUGH and leaves a
     truncated file - which silently destroyed a whole calibration, ffa_path and
     all. Everything private starts with an underscore, so strip those.
+
+    1.3.1: written to a .tmp first and swapped in whole, so a crash or power
+    cut mid-save (the AI also saves DURING a run when it relearns the
+    picker) can never leave a half-written setup; numpy numbers are saved
+    as plain numbers instead of failing.
     """
-    with io.open(CAL_PATH, "w", encoding="utf-8") as fh:
-        json.dump({k: v for k, v in cal.items() if not k.startswith("_")},
-                  fh, indent=2)
+    def plain(v):
+        if hasattr(v, "tolist"):                 # numpy number or array
+            return v.tolist()
+        raise TypeError(f"can't save a {type(v).__name__} in the setup")
+    data = {k: v for k, v in cal.items() if not k.startswith("_")}
+    tmp = CAL_PATH + ".tmp"
+    with io.open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, default=plain)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, CAL_PATH)
+
+
+# OpenCV's own imread / imwrite can't open a path with letters like é, ü or
+# Cyrillic on Windows - and every path here holds the Windows user name
+# (AppData, and the temp folder the exe unpacks to). So pictures go through
+# numpy + imdecode / imencode, which take any path.
+def read_gray(path):
+    """cv2.imread(path, IMREAD_GRAYSCALE) for any path. None if unreadable."""
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+        if not data.size:
+            return None
+        return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+    except Exception:
+        return None
+
+
+def write_png(path, img):
+    """cv2.imwrite(path, img) for any path, and whole or not at all: written
+    to a .tmp and swapped in, so a crash mid-write can't leave a broken
+    template (load_cal then drops the whole setup). True if written."""
+    tmp = path + ".tmp"
+    try:
+        ok, buf = cv2.imencode(".png", img)
+        if not ok:
+            return False
+        with open(tmp, "wb") as fh:
+            fh.write(buf.tobytes())
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
 RELAUNCH_WAIT = 120.0       # at most this long for a restarted Roblox to
                             # load - it goes on the moment the hub shows
 RECONNECT_WAIT = 60.0       # the same after clicking Reconnect
@@ -1115,17 +1164,17 @@ def load_cal():
     try:
         with open(CAL_PATH, encoding="utf-8") as fh:
             cal = json.load(fh)
-        tile = cv2.imread(TEMPLATE_PATH, cv2.IMREAD_GRAYSCALE)
+        tile = read_gray(TEMPLATE_PATH)
         if tile is None:
             return None, None
         if cal_to_1080(cal):
-            tile = cv2.imread(TEMPLATE_PATH, cv2.IMREAD_GRAYSCALE)
+            tile = read_gray(TEMPLATE_PATH)
         if not isinstance(cal.get("layout"), list):
             # a setup from before 1.1.4: taken to be made on this layout, so
             # a LATER change of screen or scaling can be noticed
             cal["layout"] = layout_tag()
             save_cal(cal)
-        cal["_gl_tile"] = cv2.imread(GL_TEMPLATE_PATH, cv2.IMREAD_GRAYSCALE)
+        cal["_gl_tile"] = read_gray(GL_TEMPLATE_PATH)
         return cal, tile
     except Exception:
         return None, None
@@ -1156,12 +1205,12 @@ def cal_to_1080(cal):
         cal["nudge3"] = int(round(cal["nudge3"] * f))
     cal["screen"] = [int(round(w * f)), VIRT_H]
     for path in (TEMPLATE_PATH, GL_TEMPLATE_PATH):
-        t = cv2.imread(path, cv2.IMREAD_GRAYSCALE) if os.path.exists(path) else None
+        t = read_gray(path) if os.path.exists(path) else None
         if t is None:
             continue
         shutil.copy2(path, path + ".bak-native")
         th, tw = t.shape
-        cv2.imwrite(path, cv2.resize(
+        write_png(path, cv2.resize(
             t, (max(1, int(round(tw * f))), max(1, int(round(th * f)))),
             interpolation=cv2.INTER_AREA if f < 1 else cv2.INTER_LINEAR))
     shutil.copy2(CAL_PATH, CAL_PATH + ".bak-native")
@@ -1310,9 +1359,35 @@ def ocr_engine():
     return _AUTO["eng"]
 
 
-def ocr_words(gray):
-    """[(text, x, y, w, h, line)] Windows reads off a greyscale picture."""
-    eng = ocr_engine()
+def ocr_engines_more():
+    """Windows' readers for the languages Rivals comes in that aren't
+    written in Latin letters (SCRIPT_LANGS), those this PC has, besides the
+    main one: [(tag, engine)]. A PC set to Russian or Japanese has its own
+    language's reader; the English one reads Cyrillic or Japanese as junk."""
+    if "more" not in _AUTO:
+        out = []
+        try:
+            from winrt.windows.media.ocr import OcrEngine
+            main = ocr_engine()
+            main_tag = (str(main.recognizer_language.language_tag).lower()
+                        if main is not None else "")
+            for lang in OcrEngine.available_recognizer_languages:
+                tag = str(lang.language_tag)
+                if (tag.split("-")[0].lower() in SCRIPT_LANGS
+                        and tag.lower() != main_tag):
+                    eng = OcrEngine.try_create_from_language(lang)
+                    if eng is not None:
+                        out.append((tag, eng))
+        except Exception:
+            out = []
+        _AUTO["more"] = out
+    return _AUTO["more"]
+
+
+def ocr_words(gray, eng=None):
+    """[(text, x, y, w, h, line)] Windows reads off a greyscale picture.
+    eng: one of ocr_engines_more(); the main reader if None."""
+    eng = ocr_engine() if eng is None else eng
     if eng is None or not gray.size:
         return []
     import asyncio
@@ -1343,10 +1418,12 @@ def white_text(bgr, lim):
     return 255 - ((lo > lim) & (hi - lo < 60)).astype(np.uint8) * 255
 
 
-def read_words(bgr, passes=AUTO_PASSES):
+def read_words(bgr, passes=AUTO_PASSES, eng=None, tag=None):
     """Every word on a screenshot, placed in the 1080-tall picture:
     [(text, x, y, w, h, (pass, line))]. Read bigger than life - the names
-    are small - but at most 9990px wide, Windows' limit."""
+    are small - but at most 9990px wide, Windows' limit. eng/tag: another
+    language's reader; its words say ((pass, tag), line), so its lines are
+    never mixed up with the main reader's."""
     h, w = bgr.shape[:2]
     if h < 2 or w < 2:
         return []
@@ -1356,8 +1433,9 @@ def read_words(bgr, passes=AUTO_PASSES):
     for lim in passes:
         big = cv2.resize(white_text(bgr, lim), None, fx=up, fy=up,
                          interpolation=cv2.INTER_CUBIC)
-        for t, x, y, ww, hh, line in ocr_words(big):
-            words.append((t, x * k, y * k, ww * k, hh * k, (lim, line)))
+        key = lim if tag is None else (lim, tag)
+        for t, x, y, ww, hh, line in ocr_words(big, eng):
+            words.append((t, x * k, y * k, ww * k, hh * k, (key, line)))
     return words
 
 
@@ -1398,6 +1476,115 @@ LAUNCHER_WORDS = ("grenade launcher", "lanzagranadas", "lancagranadas",
 GRENADE_WORDS = ("grenade", "granada", "granata", "granate", "granat",
                  "granaat", "grenada", "bomba")
 
+# ---- 1.3.1 Rivals in a language not written in Latin letters: Russian,
+# Japanese, Korean, Chinese, Thai and Arabic, the rest of Roblox's own
+# languages. Reading them takes Windows' reader for that language (it comes
+# with the language, nothing to download), and they're matched a whole line
+# of characters at a time: Chinese and Japanese have no spaces, so a name can
+# come as one word or as one word per character. Like the Latin ones these
+# are the usual words, never seen on a real screen, and a name only counts
+# where the picker's own layout (and the Random picture) agrees.
+SCRIPT_LANGS = ("ru", "ja", "ko", "zh", "th", "ar")
+SCRIPT_RANDOM = ("случайно", "случайный", "случайное", "рандом",
+                 "ランダム", "무작위", "랜덤", "随机", "隨機", "สุ่ม",
+                 "عشوائي")
+SCRIPT_LAUNCHER = ("гранатомёт", "グレネードランチャー", "유탄발사기",
+                   "그레네이드런처", "수류탄발사기", "榴弹发射器", "榴彈發射器",
+                   "เครื่องยิงลูกระเบิด", "ปืนยิงลูกระเบิด",
+                   "قاذفةالقنابل", "قاذفةقنابل", "قاذفالقنابل")
+# the plain grenade (a UTILITY), so "Граната" never passes for "Гранатомёт"
+SCRIPT_GRENADE = ("граната", "グレネード", "수류탄", "手榴弹", "手榴彈",
+                  "ระเบิดมือ", "ลูกระเบิด", "قنبلة", "قنبلةيدوية")
+SCRIPT_MATCH = 0.75           # this close to a name (a misread letter or two)
+# what a reader may give for Japanese's long-vowel mark ー
+_GLYPH_SAME = str.maketrans({"一": "ー", "－": "ー", "‐": "ー", "-": "ー",
+                             "—": "ー", "ｰ": "ー"})
+
+
+def _glyphs(t):
+    """The non-Latin letters of a word, for matching: lower case, no spaces,
+    accents, Thai and Arabic vowel marks and Japanese voicing marks off (a
+    reader misses those first), Latin letters out (_letters has those)."""
+    t = unicodedata.normalize("NFKC", str(t)).lower().translate(_GLYPH_SAME)
+    return "".join(c for c in unicodedata.normalize("NFKD", t)
+                   if not c.isascii()
+                   and (unicodedata.category(c)[0] == "L" or c == "ー"))
+
+
+def _is_script(t):
+    """Mostly non-Latin letters: a name in Russian, Japanese, Arabic..."""
+    g = _glyphs(t)
+    return len(g) >= 2 and len(g) >= len(_letters(t))
+
+
+def _rtl(g):
+    return sum(unicodedata.bidirectional(c) in ("R", "AL") for c in g) \
+        > len(g) / 2
+
+
+def _script_lines(words):
+    """Each line read, as one string of _glyphs with every character's
+    middle (left to right, or right to left for Arabic) and height:
+    [(text, xs, ys, hs)]."""
+    lines = {}
+    for t, x, y, ww, hh, key in words:
+        g = _glyphs(t)
+        if g:
+            lines.setdefault(key, []).append((x, y, ww, hh, g))
+    out = []
+    for ws in lines.values():
+        rtl = _rtl("".join(w[4] for w in ws))
+        ws.sort(key=lambda w: w[0], reverse=rtl)
+        text, xs, ys, hs = "", [], [], []
+        for x, y, ww, hh, g in ws:
+            cw = ww / len(g)
+            for i in range(len(g)):
+                xs.append(x + ww - (i + 0.5) * cw if rtl
+                          else x + (i + 0.5) * cw)
+            ys += [y + hh / 2] * len(g)
+            hs += [hh] * len(g)
+            text += g
+        out.append((text, xs, ys, hs))
+    return out
+
+
+def script_hits(words, names, avoid=()):
+    """Where one of `names` (non-Latin) reads on the screen, one per line:
+    [(cx, cy, h, score, name)]. A misread character or two still counts; a
+    piece that's closer to a word of `avoid` (the plain grenade) doesn't.
+    The middle is the WHOLE name's, from where the piece lines up with it,
+    so a character the reader missed at one end doesn't move it."""
+    want = [(n, _glyphs(n)) for n in names]
+    shun = [_glyphs(a) for a in avoid]
+    hits = []
+    for text, xs, ys, hs in _script_lines(words):
+        best = None
+        for name, g in want:
+            if len(set(g) & set(text)) < len(set(g)) / 2:
+                continue                         # another script, or chat
+            for size in range(max(1, len(g) - 2), len(g) + 3):
+                for i in range(max(1, len(text) - size + 1)):
+                    piece = text[i:i + size]
+                    r = difflib.SequenceMatcher(None, piece, g).ratio()
+                    if best is None or r > best[0]:
+                        best = (r, i, i + len(piece), name)
+        if best is None or best[0] < SCRIPT_MATCH:
+            continue
+        r, i, j, name = best
+        if shun and max(difflib.SequenceMatcher(None, text[i:j], a).ratio()
+                        for a in shun) >= r:
+            continue
+        g = _glyphs(name)
+        # one character to the next (negative right to left), and the
+        # longest run of the piece that is the name, to pin it with
+        step = ((xs[j - 1] - xs[i]) / (j - 1 - i) if j - 1 > i else
+                hs[i] * (-1 if _rtl(g) else 1))
+        a, b, _n = max(difflib.SequenceMatcher(
+            None, text[i:j], g).get_matching_blocks(), key=lambda m: m[2])
+        cx = xs[i + a] + ((len(g) - 1) / 2 - b) * step
+        hits.append((cx, sum(ys[i:j]) / (j - i), max(hs[i:j]), r, name))
+    return hits
+
 
 def random_label(t, width):
     """The word of RANDOM_WORDS a word read off the screen is, if it's the
@@ -1421,7 +1608,7 @@ def _random_ref():
         ref = None
         for path in (AUTO_RANDOM_REF, TEMPLATE_PATH):
             if ref is None and os.path.exists(path):
-                ref = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+                ref = read_gray(path)
         _AUTO["ref"] = ref
     return _AUTO["ref"]
 
@@ -1507,6 +1694,16 @@ def _find_in(gray, words):
         if best is None or cand[0] > best[0]:
             best = cand
     if best is None:
+        # its name not in Latin letters: how big the UI is can't be told
+        # from how wide the name reads, so the picture is tried at sizes
+        # from 0.7 to 2.4 above it, and has to match
+        for cx, cy, _h, _r, _name in script_hits(words, SCRIPT_RANDOM):
+            for base in (0.8, 1.0, 1.25, 1.6, 2.0):
+                score, pt, sc = match_random_ref(
+                    gray, (cx, cy - AUTO_LABEL_UP * base), base, 40 * base)
+                if score >= 0.75 and (best is None or score > best[0]):
+                    best = (score, pt, sc, (cx, cy))
+    if best is None:
         # no name read: the picture alone, across the screen at UI sizes
         # from 0.85 to 1.7, held to a higher bar
         for base in (1.0, 1.4):
@@ -1551,15 +1748,7 @@ def _find_in(gray, words):
                     for g in GRENADE_WORDS) >= 0.85
         lines.setdefault((key[0], round(cy / (12 * s))), []).append(
             (cx, cy, m.size, plain))
-    found = []
-    for parts in lines.values():
-        n = sum(p[2] for p in parts)
-        if n < 5:                            # a real chunk of the name
-            continue
-        if all(p[3] for p in parts):
-            continue                         # just "Grenade": the utility
-        cx = sum(p[0] * p[2] for p in parts) / n
-        cy = sum(p[1] * p[2] for p in parts) / n
+    def place(cx, cy, n, name=""):
         # every name in a row sits at one height, so the click spot is as
         # far above the launcher's name as Random's is above its own
         gpt = (cx, cy + (ry - rlabel[1]) if rlabel else
@@ -1568,12 +1757,28 @@ def _find_in(gray, words):
         c, r = round(col), round(row)
         on_grid = (abs(col - c) < 0.3 and abs(row - r) < 0.3
                    and 0 <= r <= 6 and 0 <= c <= 4 and (c, r) != (0, 0))
-        found.append((on_grid, n, gpt, c, r))
+        return (on_grid, n, gpt, c, r, name)
+
+    found = []
+    for parts in lines.values():
+        n = sum(p[2] for p in parts)
+        if n < 5:                            # a real chunk of the name
+            continue
+        if all(p[3] for p in parts):
+            continue                         # just "Grenade": the utility
+        found.append(place(sum(p[0] * p[2] for p in parts) / n,
+                           sum(p[1] * p[2] for p in parts) / n, n))
+    if not any(f[0] for f in found):
+        # not in Latin letters: Russian, Japanese, Korean, Chinese, Thai...
+        for cx, cy, _h, score, name in script_hits(words, SCRIPT_LAUNCHER,
+                                                   SCRIPT_GRENADE):
+            found.append(place(cx, cy, score * len(_glyphs(name)), name))
     found.sort(key=lambda f: (f[0], f[1]), reverse=True)
     if found and found[0][0]:
-        _, _, gpt, c, r = found[0]
+        _, _, gpt, c, r, name = found[0]
         out["launcher"] = (int(round(gpt[0])), int(round(gpt[1])))
-        out["how"]["launcher"] = f"name, column {c + 1} row {r + 1}"
+        out["how"]["launcher"] = (f"name{f' {name}' if name else ''}, "
+                                  f"column {c + 1} row {r + 1}")
     elif found:
         miss("read a Grenade Launcher name, but it isn't on the weapon grid",
              "the launcher isn't on the grid")
@@ -1630,15 +1835,26 @@ def find_setup(bgr, first=None):
     words = (list(first) + read_words(bgr, AUTO_PASSES[1:])
              if first is not None else read_words(bgr))
     res = _find_in(gray, words)
-    if res["random"] is None or res["launcher"] is None:
+
+    def got(r):
+        return (r["random"] is not None) + (r["launcher"] is not None)
+    if got(res) < 2:
         more = read_words(bgr, (AUTO_LAST_PASS,))
         if more:
-            again = _find_in(gray, words + more)
-
-            def got(r):
-                return (r["random"] is not None) + (r["launcher"] is not None)
+            words = words + more
+            again = _find_in(gray, words)
             if got(again) > got(res):
                 res = again
+    if got(res) < 2:
+        # Rivals in Russian, Japanese...: read again with this PC's reader
+        # for that language. Never on a PC that only has Latin languages.
+        for tag, eng in ocr_engines_more():
+            words = words + read_words(bgr, AUTO_PASSES, eng, tag)
+            again = _find_in(gray, words)
+            if got(again) > got(res):
+                res = again
+            if got(res) == 2:
+                break
     return res
 
 
@@ -1654,7 +1870,7 @@ def draw_setup(bgr, res, path):
             cv2.circle(img, pt, 16, colour, 3)
             cv2.putText(img, key, (pt[0] + 20, pt[1] + 6),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, colour, 2)
-    cv2.imwrite(path, img)
+    write_png(path, img)
 
 
 # ---- 1.3 the AI is the default: Start works with no setup at all. The run
@@ -1832,6 +2048,60 @@ def rotate_log(path=None, limit=LOG_KEEP_BYTES):
     except OSError:
         pass
     return False
+
+
+REPORT_LOG_LINES = 80          # the end of log.txt a bug report carries
+_TAIL_BYTES = 256 * 1024       # plenty for that, from a log of megabytes
+
+
+def log_tail(path=None, n=REPORT_LOG_LINES):
+    """The last n lines of log.txt, [] if there is none. Reads only the end:
+    a day-long run leaves megabytes."""
+    path = path or LOG_PATH
+    try:
+        with io.open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - _TAIL_BYTES))
+            data = fh.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", "replace").splitlines()
+    if size > _TAIL_BYTES:
+        lines = lines[1:]              # the first one starts mid-line
+    return [ln for ln in lines if ln.strip()][-n:]
+
+
+# A bug report is public. The Windows user name hides in paths (an error
+# saying C:\Users\José\AppData\...), and a Discord webhook link lets anyone
+# who has it post in that channel.
+_USER_DIR_RE = re.compile(
+    r"(?i)\b([a-z]:[\\/]+(?:users|documents and settings)[\\/]+)"
+    r"[^\\/\r\n\"'<>|:*?]+")
+_WEBHOOK_RE = re.compile(
+    r"(?i)https?://(?:[\w-]+\.)?discord(?:app)?\.com/api/webhooks/\S+")
+
+
+def scrub_private(text, user=None):
+    """Text with the Windows user name out of every path and webhook links
+    blanked: C:\\Users\\José\\AppData -> C:\\Users\\<you>\\AppData."""
+    text = _WEBHOOK_RE.sub("<webhook link>", str(text))
+    text = _USER_DIR_RE.sub(r"\1<you>", text)
+    user = os.environ.get("USERNAME", "") if user is None else user
+    if len(user) >= 3:                 # a path somewhere else: D:\José\...
+        text = re.sub(r"(?i)(?<=[\\/])" + re.escape(user) + r"(?=[\\/])",
+                      "<you>", text)
+    return text
+
+
+def windows_name():
+    """'Windows 11 (build 26100)'. From the build: Windows 11 still calls
+    itself 10 everywhere else."""
+    try:
+        b = sys.getwindowsversion().build
+    except Exception:
+        return "Windows"
+    return f"Windows {'11' if b >= 22000 else '10'} (build {b})"
 
 
 SINGLE_INSTANCE_MUTEX = "Local\\GlassMacro.SingleInstance"
@@ -2172,8 +2442,19 @@ def held_name_is(t):
     too close to call. The English name may read a little garbled
     ("Grenaaed.un?her" is 0.79 like it); a name in another language must
     read nearly whole, or "Grenade" (a utility) would pass for the French
-    "Lance-grenades". Checked on every Rivals weapon name: all "other"."""
+    "Lance-grenades". Checked on every Rivals weapon name: all "other".
+    Not in Latin letters (Russian, Japanese...): like a SCRIPT_LAUNCHER name
+    and not the plain grenade, or "other" when it's nothing like one."""
     low = _letters(t)
+    g = _glyphs(t)
+    if _is_script(t):
+        rl = max(difflib.SequenceMatcher(None, g, _glyphs(n)).ratio()
+                 for n in SCRIPT_LAUNCHER)
+        rg = max(difflib.SequenceMatcher(None, g, _glyphs(n)).ratio()
+                 for n in SCRIPT_GRENADE)
+        if rl >= SCRIPT_MATCH and rl > rg:
+            return "launcher"
+        return "other" if rl < 0.6 or rg >= rl else None
     if len(low) < 3:
         return None
     en = difflib.SequenceMatcher(None, low, "grenadelauncher").ratio()
@@ -2200,24 +2481,37 @@ def read_held(bgr, s=None):
     crop = img[y0:max(y0 + 1, int(H - bot * s)), x0:W]
     if crop.shape[0] < 10 or crop.shape[1] < 10:
         return None, ""
-    other = None
-    for pic in _held_pictures(crop):
+    other = None                # (name, written in non-Latin letters)
+    script = False              # some reader saw a name in non-Latin letters
+    # Rivals in Russian, Japanese...: this PC's reader for that language too
+    engines = [None] + [e for _tag, e in ocr_engines_more()]
+    for eng, pic in ((e, p) for e in engines for p in _held_pictures(crop)):
         big = cv2.resize(pic, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
         lines = {}
-        for t, x, y, w, h, ln in ocr_words(big):
+        for t, x, y, w, h, ln in ocr_words(big, eng):
             lines.setdefault(ln, []).append((x / 2, t, (x + w) / 2, h / 2))
         for ws in lines.values():
             ws.sort()
             if (x0 + max(q[2] for q in ws) < W - HELD_EDGE * s
                     or max(q[3] for q in ws) < HELD_MIN_H * s):
                 continue
-            name = " ".join(q[1] for q in ws)
+            parts = [q[1] for q in ws]
+            if _rtl(_glyphs("".join(parts))):
+                parts.reverse()                  # Arabic reads right to left
+            name = " ".join(parts)
             what = held_name_is(name)
             if what == "launcher":
                 return "launcher", name
-            if what == "other" and other is None:
-                other = name
-    return ("other", other) if other else (None, "")
+            glyph = _is_script(name)
+            script = script or glyph
+            if what == "other" and (other is None or (glyph and not other[1])):
+                other = (name, glyph)
+    if other and script and not other[1]:
+        # the name is in Russian, say: what the English reader made of it is
+        # junk, and the Russian reader couldn't call it - read again, never
+        # "wrong weapon" (that presses 1 and re-picks)
+        other = None
+    return ("other", other[0]) if other else (None, "")
 
 
 def find_join_button():
@@ -2362,7 +2656,7 @@ def save_event_shot(tag, pos=None):
             cv2.circle(img, p, 34, (0, 0, 255), 3)
             cv2.drawMarker(img, p, (0, 0, 255), cv2.MARKER_CROSS, 22, 2)
         name = time.strftime("%m%d_%H%M%S") + f"_{tag}.png"
-        cv2.imwrite(os.path.join(EVENT_DIR, name), img)
+        write_png(os.path.join(EVENT_DIR, name), img)
         trim_folder(EVENT_DIR, KEEP_EVENTS)
         return name
     except Exception:
@@ -2594,11 +2888,14 @@ def round_box(w, h, fill, border, bg=None, radius=8, ss=4):
 # can be switched off in Settings. Everything else in the app stays offline.
 REPO = "Ariliux/GlassMacro"
 RELEASES_URL = f"https://github.com/{REPO}/releases/latest"
+ISSUES_NEW_URL = f"https://github.com/{REPO}/issues/new"
 # By the repo's permanent number, not its name: if the account were ever
 # renamed or deleted, someone could register "Ariliux" again and publish a
 # fake GlassMacro - the number can never be re-registered.
 REPO_ID = 1398827524
 LATEST_API = f"https://api.github.com/repositories/{REPO_ID}/releases/latest"
+# one release by its tag (the notes of the version just installed)
+TAG_API = f"https://api.github.com/repositories/{REPO_ID}/releases/tags/v{{}}"
 UPDATE_EVERY = 12 * 3600       # runs last for days, so check again now and then
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 
@@ -2622,10 +2919,11 @@ def _http(req, timeout):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def release_info(timeout=6.0):
-    """The newest published release, or None. A dict with:
-    version, page (release page), zip (download url or None), sha256,
-    exe (url of the release's GlassMacro.exe or None), exe_sha256.
+def release_info(timeout=6.0, tag=None):
+    """The newest published release (or the one tagged v<tag>), or None.
+    A dict with: version, page (release page), zip (download url or None),
+    sha256, exe (url of the release's GlassMacro.exe or None), exe_sha256,
+    notes (the release notes as written on GitHub, Markdown, or "").
 
     From 1.2.2 an update downloads the exe itself; the zip is only still
     published for versions up to 1.2.1, whose updater knows nothing else.
@@ -2634,7 +2932,8 @@ def release_info(timeout=6.0):
     "no news", and the app carries on exactly as before.
     """
     import urllib.request
-    req = urllib.request.Request(LATEST_API, headers={
+    api = TAG_API.format(tag) if tag else LATEST_API
+    req = urllib.request.Request(api, headers={
         "Accept": "application/vnd.github+json",
         "User-Agent": f"{APP_NAME}/{APP_VER}"})
     try:
@@ -2647,7 +2946,8 @@ def release_info(timeout=6.0):
         if not url.startswith(f"https://github.com/{REPO}/"):
             url = RELEASES_URL           # only ever open our own release page
         info = {"version": tag.lstrip("vV"), "page": url, "zip": None,
-                "sha256": None, "exe": None, "exe_sha256": None}
+                "sha256": None, "exe": None, "exe_sha256": None,
+                "notes": str(data.get("body") or "")[:NOTES_READ_MAX]}
         # the app (exe or zip), but only from THIS repo's releases and only
         # with the fingerprint GitHub publishes for it - no fingerprint, no
         # auto-update
@@ -2666,6 +2966,67 @@ def release_info(timeout=6.0):
         return info
     except Exception:
         return None
+
+
+NOTES_READ_MAX = 8000      # characters of a release's notes kept at all
+WHATS_NEW_WAIT = 60.0      # what's new waits this long for another pop-up
+NOTES_IN_POPUP_FROM = (1, 3, 1)   # the first version whose update pop-up
+#                                   shows the notes
+NOTES_MAX_LINES = 18       # ...and shown in a pop-up, so it fits a screen
+NOTES_MAX_CHARS = 1400
+
+
+def notes_text(body, max_lines=NOTES_MAX_LINES, max_chars=NOTES_MAX_CHARS):
+    """A release's GitHub notes (Markdown) as plain text for a Windows
+    pop-up: "### Fixes" becomes "FIXES", "- " bullets "•", and bold, code
+    and links lose their marks. It stops at "Which file to download" and the
+    "Found a bug?" line, and skips the "Download ... below" line - the pop-up
+    is the download. Cut to max_lines / max_chars at a whole line, ending in
+    "…". "" when there is nothing to show."""
+    if not body:
+        return ""
+    out, heads = [], set()                       # heads: lines that were "### X"
+    for raw in str(body).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        low = line.lower()
+        if (low.startswith("#") and "which file" in low) or \
+                low.startswith("found a bug"):
+            break
+        if low.startswith("download "):
+            continue
+        head = re.match(r"#{1,6}\s+(.*)", line)
+        if head:
+            line = head.group(1).replace("**", "").upper()   # no bold here
+            if out and out[-1]:
+                out.append("")
+            heads.add(len(out))
+        bullet = re.match(r"[-*+]\s+(.*)", line)
+        if bullet:
+            line = "\u2022 " + bullet.group(1)
+        line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)       # pictures
+        line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)   # links
+        line = re.sub(r"<[^>]*>", "", line)                     # html
+        line = line.replace("**", "").replace("__", "").replace("`", "")
+        # Windows draws <a ...> in a pop-up as a link: none from outside
+        line = line.replace("<", "\u2039").strip()
+        if not line:
+            if out and out[-1]:
+                out.append("")
+            continue
+        out.append(line)
+    shown, total, cut = [], 0, False
+    for line in out:
+        if len(shown) >= max_lines or total + len(line) > max_chars:
+            cut = True
+            break
+        shown.append(line)
+        total += len(line) + 1
+    # never end on a blank line, nor on a heading whose lines were cut off
+    while shown and (not shown[-1] or (cut and len(shown) - 1 in heads)):
+        shown.pop()
+    if cut and shown:
+        shown.append("\u2026")
+    return "\n".join(shown)
 
 
 def update_sources(info):
@@ -3696,44 +4057,94 @@ def _gem_icon(size):
         return None
 
 
-def ask_to_update(new_version=None, notes=None):
-    """The update pop-up: a plain Windows box with GlassMacro's gem -
-    "v1.0.8 is available. Do you want to update?" - Yes / No. Blocks
-    until answered, so call it on its own thread. 'yes', 'no', or None."""
+def _own_page(page):
+    """page, if it is one of this repo's own GitHub pages, else None."""
+    page = str(page or "")
+    return page if page.startswith(f"https://github.com/{REPO}/") else None
+
+
+def _gem_box(text, notes="", page=None, yes_no=True, on_shown=None):
+    """A plain Windows box with GlassMacro's gem: text, then the release
+    notes under "What's new" (open from the start, can be folded away), and
+    a "Full notes on GitHub" link when page is this repo's. Yes / No when
+    yes_no, else OK. Blocks until closed: run it on its own thread.
+    'yes', 'no', 'ok', or None if nothing could be shown. on_shown(hwnd) is
+    called once the box is up (the tests take its picture there)."""
     fn = _task_dialog_function()
-    play_foreground_sound()
-    text = (f"v{new_version} is available.\nDo you want to update?"
-            if new_version else
-            "An update is available.\nDo you want to update?")
+    page = _own_page(page)
     if fn is None:                               # very old Windows: MessageBox
+        full = text + (f"\n\nWhat's new:\n{notes}" if notes else "")
         got = ctypes.windll.user32.MessageBoxW(
-            None, text, "GlassMacro", 0x40 | 0x4 | 0x40000 | 0x10000)
-        return "yes" if got == 6 else "no"
+            None, full, "GlassMacro",
+            (0x40 | 0x4 if yes_no else 0x40) | 0x40000 | 0x10000)
+        return ("yes" if got == 6 else "no") if yes_no else "ok"
     big, small = _gem_icon(32), _gem_icon(16)
     u = ctypes.WinDLL("user32")
     u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
                                wintypes.LPARAM]
 
     def on_event(hwnd, msg, wparam, lparam, data):
-        if msg == 0 and big:                     # TDN_CREATED: title bar gem
-            u.SendMessageW(hwnd, 0x80, 1, big)    # WM_SETICON, ICON_BIG
-            u.SendMessageW(hwnd, 0x80, 0, small or big)
+        if msg == 0:                             # TDN_CREATED
+            if big:                              # the gem in the title bar
+                u.SendMessageW(hwnd, 0x80, 1, big)    # WM_SETICON, ICON_BIG
+                u.SendMessageW(hwnd, 0x80, 0, small or big)
+            if on_shown:
+                try:
+                    on_shown(hwnd)
+                except Exception:
+                    pass
+        elif msg == 3 and page:                  # TDN_HYPERLINK_CLICKED
+            try:
+                if ctypes.wstring_at(lparam) == page:
+                    os.startfile(page)
+            except Exception:
+                pass
         return 0
     callback = _TDCALLBACK(on_event)
     cfg = _TASKDIALOGCONFIG()
     cfg.cbSize = ctypes.sizeof(_TASKDIALOGCONFIG)
     cfg.dwFlags = 0x0002 | 0x0008                # USE_HICON_MAIN | ALLOW_CANCEL
-    cfg.dwCommonButtons = 0x2 | 0x4              # Yes | No
+    cfg.dwCommonButtons = 0x2 | 0x4 if yes_no else _TDCBF_OK
     cfg.pszWindowTitle = "GlassMacro"
     cfg.hMainIcon = big or ctypes.windll.user32.LoadIconW(
         None, ctypes.cast(ctypes.c_void_p(32516), wintypes.LPCWSTR))
     cfg.pszContent = text                        # no headline: a plain box
-    cfg.nDefaultButton = 6                       # Yes
+    if notes:
+        cfg.dwFlags |= 0x0080                    # EXPANDED_BY_DEFAULT
+        cfg.pszExpandedInformation = notes
+        cfg.pszExpandedControlText = "Hide what's new"
+        cfg.pszCollapsedControlText = "What's new"
+    if page:
+        cfg.dwFlags |= 0x0001                    # ENABLE_HYPERLINKS
+        cfg.pszFooter = f'<a href="{page}">Full notes on GitHub</a>'
+    cfg.nDefaultButton = 6 if yes_no else 1      # Yes / OK
     cfg.pfCallback = ctypes.cast(callback, ctypes.c_void_p).value
     pressed = ctypes.c_int(0)
     if fn(ctypes.byref(cfg), ctypes.byref(pressed), None, None) != 0:
         return None
+    if not yes_no:
+        return "ok"
     return "yes" if pressed.value == 6 else "no"
+
+
+def ask_to_update(new_version=None, notes=None, page=None, on_shown=None):
+    """The update pop-up: "v1.3.1 is available. Do you want to update?"
+    - Yes / No, with that version's release notes from GitHub under it
+    (notes: plain text from notes_text). Blocks until answered, so call it
+    on its own thread. 'yes', 'no', or None."""
+    play_foreground_sound()
+    text = (f"v{new_version} is available.\nDo you want to update?"
+            if new_version else
+            "An update is available.\nDo you want to update?")
+    return _gem_box(text, notes or "", page, yes_no=True, on_shown=on_shown)
+
+
+def show_whats_new(version, notes, page=None, on_shown=None):
+    """Once, on the first start after an update: "GlassMacro is now
+    v1.3.1." and that version's release notes. OK only, no sound. Blocks
+    until closed: call it on its own thread. 'ok' or None."""
+    return _gem_box(f"GlassMacro is now v{version}.", notes or "", page,
+                    yes_no=False, on_shown=on_shown)
 
 
 class WarningPopup:
@@ -5235,9 +5646,12 @@ class GlassMacro(ctk.CTk):
         self.lbl_log_count = ctk.CTkLabel(foot, text="", text_color=MUTED,
                                           font=self.F(11), height=16)
         self.lbl_log_count.pack(side="left")
+        self.btn_log_bug = self._ghost(foot, "Report a bug", self._report_bug)
+        self.btn_log_bug.configure(width=104, height=28)
+        self.btn_log_bug.pack(side="right")
         self.btn_log_open = self._ghost(foot, "Open log.txt", self._open_log)
         self.btn_log_open.configure(width=104, height=28)
-        self.btn_log_open.pack(side="right")
+        self.btn_log_open.pack(side="right", padx=(0, 8))
         self.btn_log_copy = self._ghost(foot, "Copy", self._copy_log)
         self.btn_log_copy.configure(width=72, height=28)
         self.btn_log_copy.pack(side="right", padx=(0, 8))
@@ -5398,6 +5812,67 @@ class GlassMacro(ctk.CTk):
             os.startfile(LOG_PATH)
         except Exception as exc:
             self.log(f"could not open log.txt: {exc}")
+
+    def _bug_info(self):
+        """What a bug report needs first: the version, Windows, the screen
+        and its scaling (the usual reason a spot is missed) and Roblox."""
+        sw, sh = screen_size()
+        try:
+            screens = int(_user32.GetSystemMetrics(80))     # SM_CMONITORS
+        except Exception:
+            screens = 1
+        h = roblox_hwnd()
+        full = roblox_fullscreen(h) if h else None
+        return [
+            f"GlassMacro {APP_VER}"
+            + ("" if getattr(sys, "frozen", False) else " (from source)"),
+            windows_name(),
+            f"Screen {sw}x{sh} at {display_scaling()}% scaling"
+            + (f", {screens} screens" if screens > 1 else ""),
+            "Roblox " + ("not open" if not h else "fullscreen" if full
+                         else "windowed" if full is False else "open"),
+            "Weapon setup " + ("saved" if os.path.exists(CAL_PATH)
+                               else "not done"),
+        ]
+
+    def _report_bug(self):
+        """Copy what a bug report needs (the info above and the end of the
+        log, with the Windows user name taken out) and open a new issue on
+        GitHub to paste it into. The app sends nothing itself: the user sees
+        all of it before posting."""
+        copied = False
+        try:
+            tail = log_tail()
+            text = "\n".join(self._bug_info() + [""] + (
+                [f"Last {len(tail)} lines of log.txt:", *tail] if tail
+                else ["log.txt is empty"]))
+            self.clipboard_clear()
+            self.clipboard_append("```\n" + scrub_private(text) + "\n```")
+            copied = True
+        except Exception as exc:
+            self.log(f"could not copy the bug report info: {exc}")
+        import urllib.parse
+        body = ("**What happened?**\n\n\n"
+                "**What did you expect to happen?**\n\n\n"
+                "**Info and log**\n"
+                + ("GlassMacro copied them for you: click here and press "
+                   "Ctrl+V\n\n" if copied else
+                   "Copy them from GlassMacro's Log page and paste them "
+                   "here\n\n"))
+        url = ISSUES_NEW_URL + "?" + urllib.parse.urlencode(
+            {"title": "Bug: ", "body": body})
+        try:
+            os.startfile(url)
+        except Exception as exc:
+            self.log(f"could not open GitHub: {exc}")
+            self._toast("Couldn't open GitHub · " + (
+                "your info and log are copied" if copied
+                else "see the Log page"), "warn")
+            return
+        self._toast("Copied your info and log · paste them into the bug "
+                    "report with Ctrl+V" if copied else
+                    "Opened a bug report on GitHub", "ok" if copied
+                    else "info", ms=5000)
 
     # ---- the status card ----
     def _card(self, parent, **kw):
@@ -5807,6 +6282,10 @@ class GlassMacro(ctk.CTk):
             body, self._auto_text(), self.auto_setup, self._px,
             (fam, size, "bold" if self._font_name else "normal"), image=pic)
         self.btn_auto.pack(fill="x", pady=(10, 0))
+        # 1.3.1: under each button, what YOU do after pressing it
+        self.lbl_auto_how = self._how_label(
+            body, "Press it, then open the weapon picker in Rivals and press "
+                  "{setup} \u00b7 the AI finds all 3 spots")
         self.btn_cal = ctk.CTkButton(
             body, text="I'm on the weapon picker · start setup",
             height=46, corner_radius=12, fg_color=ACCENT,
@@ -5814,7 +6293,22 @@ class GlassMacro(ctk.CTk):
             text_color_disabled=SUBTLE, font=self.F(14, semi=True),
             command=self.calibrate)
         self.btn_cal.pack(fill="x", pady=(10, 0))
-        self._rewrap_on(self._guide_body, (self.lbl_intro, self.lbl_guide))
+        self.lbl_cal_how = self._how_label(
+            body, "Weapon picker open first \u00b7 then do the 3 steps above, "
+                  "pressing {setup} on each")
+        self._rewrap_on(self._guide_body, (self.lbl_intro, self.lbl_guide,
+                                           self.lbl_auto_how,
+                                           self.lbl_cal_how))
+
+    def _how_label(self, parent, template, anchor="center", pady=(5, 0)):
+        """A small how-to line under a button whose job needs the player to
+        do something in Rivals themselves. {setup} etc. follow the hotkeys."""
+        lbl = self._keyed(ctk.CTkLabel(
+            parent, text="", text_color=MUTED, font=self.F(11), height=16,
+            anchor=anchor, justify="center" if anchor == "center" else "left"),
+            template)
+        lbl.pack(fill="x", pady=pady)
+        return lbl
 
     PREVIEW_K = 1.35                # the guide's big picture, vs a row's
 
@@ -5893,7 +6387,7 @@ class GlassMacro(ctk.CTk):
         self.weap_ready = self._card(parent)
         self._sheen(self.weap_ready)
         inner = ctk.CTkFrame(self.weap_ready, fg_color="transparent")
-        inner.pack(fill="x", padx=18, pady=16)
+        inner.pack(fill="x", padx=18, pady=(16, 0))
         # Home's setup card has weap_tile / lbl_weap / lbl_cal; these are
         # this page's own copies, painted by _show_cal alongside them
         self._wp_tile = ctk.CTkLabel(inner, text="✓", width=40, height=40,
@@ -5911,6 +6405,13 @@ class GlassMacro(ctk.CTk):
                                     height=16, font=self.F(12), anchor="w",
                                     justify="left", wraplength=360)
         self._wp_cal.pack(fill="x")
+        # 1.3.1: the AI's own picture of the picker it read - packed by
+        # _show_cal only when the AI made this setup and the picture is there
+        self.lnk_ai_pic = ctk.CTkLabel(txt, text="See what the AI saw \u203a",
+                                       text_color=ACCENT, height=18,
+                                       font=self.F(11, semi=True),
+                                       anchor="w", cursor="hand2")
+        self.lnk_ai_pic.bind("<Button-1>", lambda _e: self._open_ai_picture())
         self.btn_redo = ctk.CTkButton(inner, text="Redo setup", width=104,
                                       height=34, corner_radius=10,
                                       fg_color="transparent", border_width=1,
@@ -5925,6 +6426,19 @@ class GlassMacro(ctk.CTk):
             command=self.auto_setup)
         self.btn_auto_redo.pack(side="right", padx=(0, 8))
         self._rewrap_on(inner, (self._wp_cal,), indent=290)
+        # 1.3.1: what each button needs YOU to do once it's pressed
+        how = ctk.CTkFrame(self.weap_ready, fg_color="transparent")
+        how.pack(fill="x", padx=18, pady=(10, 14))
+        self.lbl_wp_how = (
+            self._how_label(how, "Auto redo \u00b7 press it, open the weapon "
+                                 "picker in Rivals and press {setup}. The AI "
+                                 "finds all 3 spots.", anchor="w", pady=0),
+            self._how_label(how, "Redo setup \u00b7 by hand: press it, open "
+                                 "the picker, then hover Random, the Grenade "
+                                 "Launcher and loadout slot 1, pressing "
+                                 "{setup} on each.",
+                            anchor="w", pady=(2, 0)))
+        self._rewrap_on(how, self.lbl_wp_how)
 
     # ---- activity: a readable feed, with the raw log one click away ----
     def _build_activity(self, page):
@@ -6510,6 +7024,9 @@ class GlassMacro(ctk.CTk):
         self._link_row(card, "Open log.txt",
                        "Every line it has written, for bug reports",
                        self._open_log)
+        self._link_row(card, "Report a bug",
+                       "Copies your info and log, then opens a bug report "
+                       "on GitHub", self._report_bug)
 
         self._keyed(ctk.CTkLabel(sp, text="", text_color=MUTED,
                                  font=self.F(11), height=16),
@@ -8256,7 +8773,9 @@ class GlassMacro(ctk.CTk):
         def run():
             pop.open, pop.last = True, time.time()
             try:
-                choice = ask_to_update(info["version"])
+                choice = ask_to_update(info["version"],
+                                       notes_text(info.get("notes")),
+                                       info.get("page"))
             except Exception as exc:
                 choice = None
                 self._ui(lambda e=str(exc): self.log(
@@ -8388,6 +8907,9 @@ class GlassMacro(ctk.CTk):
             return          # not just updated: never touch the staging folder,
             #                 a hand-over might be running from it right now
         self.log(f"updated: GlassMacro {old} -> {APP_VER}")
+        if (version_tuple(old) or (0,)) < NOTES_IN_POPUP_FROM:
+            # its update pop-up had no notes in it: show them now, once
+            self._whats_new()
 
         def tidy():
             time.sleep(20)
@@ -8405,6 +8927,39 @@ class GlassMacro(ctk.CTk):
                 os.path.dirname(os.path.abspath(sys.executable)),
                 "_internal.old"), ignore_errors=True)
         threading.Thread(target=tidy, daemon=True).start()
+
+    def _whats_new(self):
+        """Right after an update from a version whose update pop-up had no
+        notes (1.3.0 and older): show this version's release notes from
+        GitHub once ("GlassMacro is now v1.3.1." + What's new). Skipped
+        quietly with no network, no notes, a run already going, or update
+        checks turned off (then GlassMacro never contacts GitHub)."""
+        if not self.settings.get("check_updates", True):
+            return
+        if not hasattr(self, "_popup"):
+            self._popup = WarningPopup()
+        pop = self._popup
+
+        def run():
+            info = release_info(tag=APP_VER)
+            notes = notes_text((info or {}).get("notes"))
+            # another pop-up (the screen check at open) goes first
+            end = time.time() + WHATS_NEW_WAIT
+            while pop.open and time.time() < end:
+                time.sleep(0.5)
+            if not notes or self.running or pop.open:
+                return
+            pop.open, pop.last = True, time.time()
+            try:
+                show_whats_new(APP_VER, notes, (info or {}).get("page"))
+                self._ui(lambda: self.log(
+                    f"showed what's new in {APP_VER}"))
+            except Exception as exc:
+                self._ui(lambda e=str(exc): self.log(
+                    f"could not show what's new: {e}"))
+            finally:
+                pop.open = False
+        threading.Thread(target=run, daemon=True).start()
 
     def open_data(self):
         try:
@@ -9586,7 +10141,10 @@ class GlassMacro(ctk.CTk):
                 sub.configure(text=cal_text)
                 tile.configure(text="✓", fg_color=GREEN_DIM,
                                text_color=GREEN)
+            self._paint_ai_picture(bool((self.cal or {}).get("auto"))
+                                   and os.path.exists(AUTO_SHOT_PATH))
         else:
+            self._paint_ai_picture(False)
             # Home's summary row, shown under the setup card before setup
             if ai_available():
                 # nothing to do: the first run reads the picker itself
@@ -9611,6 +10169,26 @@ class GlassMacro(ctk.CTk):
         self._apply_topmost()        # the pin comes back once setup ends
         self._paint_pill()
         self._paint_badges()
+
+    def _paint_ai_picture(self, show):
+        """The Weapons page's "See what the AI saw" link, shown or not."""
+        link = getattr(self, "lnk_ai_pic", None)
+        if link is None:
+            return
+        if show and not link.winfo_manager():
+            link.pack(fill="x", pady=(4, 0))
+        elif not show and link.winfo_manager():
+            link.pack_forget()
+
+    def _open_ai_picture(self):
+        """Open the picture of the picker the AI last read, with Random,
+        the Grenade Launcher and the loadout slot ringed (it never leaves
+        this PC)."""
+        try:
+            os.startfile(AUTO_SHOT_PATH)
+            self.log("opened the AI's picture of your weapon picker")
+        except Exception as exc:
+            self.log(f"could not open the AI's picture: {exc}")
 
     # ----------------------------------------------------------- actions --
     def calibrate(self):
@@ -9699,9 +10277,9 @@ class GlassMacro(ctk.CTk):
         h, w = shot.shape
         x0, y0 = max(0, rx - GRAB // 2), max(0, ry - GRAB // 2)
         x1, y1 = min(w, x0 + GRAB), min(h, y0 + GRAB)
-        cv2.imwrite(TEMPLATE_PATH, shot[y0:y1, x0:x1])
+        write_png(TEMPLATE_PATH, shot[y0:y1, x0:x1])
         gx0, gy0 = max(0, gx - GRAB // 2), max(0, gy - GRAB // 2)
-        cv2.imwrite(GL_TEMPLATE_PATH,
+        write_png(GL_TEMPLATE_PATH,
                     shot[gy0:min(h, gy0 + GRAB), gx0:min(w, gx0 + GRAB)])
         cal = {
             "screen": [w, h],
@@ -10396,8 +10974,9 @@ class GlassMacro(ctk.CTk):
     def _stuck_check(self, log, stalled, st):
         """Quiet for STALL_AFTER (nothing recognised): is the match even
         running? The AI reads the match clock every STUCK_LOOK_EVERY. The
-        same time STUCK_SAME_READS reads running means an empty server
-        waiting for players; no clock at all for STUCK_NO_CLOCK means stuck
+        same time STUCK_SAME_READS reads running means a frozen match that
+        never started (alone in a RUNNING match is fine - it stays); no
+        clock at all for STUCK_NO_CLOCK means stuck
         on some other screen. Either way: restart Roblox and join a fresh
         FFA server, sharing the hourly restarts with closed and frozen.
         True if it restarted."""
@@ -10429,8 +11008,8 @@ class GlassMacro(ctk.CTk):
                 "stuck again - not restarting Roblox again this hour")):
             return False
         if frozen:
-            why = (f"empty server - the match clock has sat at {clock} for "
-                   f"{STUCK_SAME_READS - 1} min, so the match isn't running")
+            why = (f"frozen match - the match clock has sat at {clock} for "
+                   f"{STUCK_SAME_READS - 1} min, so it never started")
         else:
             why = (f"stuck - no match on screen for "
                    f"{int((now - st['clock_at']) / 60)} min")
@@ -11026,7 +11605,7 @@ class GlassMacro(ctk.CTk):
                     os.makedirs(STALL_DIR, exist_ok=True)
                     img = grab_bgr()
                     nm = time.strftime("%m%d_%H%M%S") + "_stall.png"
-                    cv2.imwrite(os.path.join(STALL_DIR, nm), img)
+                    write_png(os.path.join(STALL_DIR, nm), img)
                     trim_folder(STALL_DIR, KEEP_STALLS)
                     self._ui(lambda m=int(stalled / 60), f=nm: self.log(
                         f"quiet for {m} min (not died, nothing to do - "
@@ -11194,7 +11773,7 @@ class GlassMacro(ctk.CTk):
             cv2.putText(img, "CLICK", (int(gx) - 34, int(gy) + 54),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
             name = time.strftime("%H%M%S") + "_" + tag + ".png"
-            cv2.imwrite(os.path.join(SHOT_DIR, name), img)
+            write_png(os.path.join(SHOT_DIR, name), img)
             trim_folder(SHOT_DIR, KEEP_PICKS)
             self._ui(lambda nm=name: self.log(f"  saved {nm}"))
         except Exception as exc:
