@@ -7,14 +7,14 @@
 <p align="center">
   <a href="../../releases/latest"><img src="https://img.shields.io/badge/release-v1.3.1-blue" alt="release"></a>
   <a href="../../releases"><img src="https://img.shields.io/github/downloads/Ariliux/GlassMacro/total?label=downloads&color=blue" alt="downloads"></a>
-  <a href="https://discord.gg/MZ5PTDCk9G"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2FMZ5PTDCk9G%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&suffix=%20members&label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Discord"></a>
+  <a href="https://discord.gg/BPVF43sKrW"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2FBPVF43sKrW%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&suffix=%20members&label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Discord"></a>
 </p>
 
 <p align="center">
   <a href="../../releases/latest"><b>Download</b></a> ·
   <a href="#setting-it-up"><b>Set it up</b></a> ·
   <a href="#if-something-goes-wrong"><b>Problems?</b></a> ·
-  <a href="https://discord.gg/MZ5PTDCk9G"><b>Discord</b></a>
+  <a href="https://discord.gg/BPVF43sKrW"><b>Discord</b></a>
 </p>
 
 <p align="center">
