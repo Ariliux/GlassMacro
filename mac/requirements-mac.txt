@@ -1,0 +1,9 @@
+customtkinter==5.2.2
+numpy
+opencv-python
+pillow
+pyobjc-framework-Quartz
+pyobjc-framework-Vision
+pyobjc-framework-Cocoa
+pyobjc-framework-ApplicationServices
+pyobjc-framework-CoreText

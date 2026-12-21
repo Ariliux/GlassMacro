@@ -1,0 +1,74 @@
+# Builds GlassMacro.dmg on GitHub's Mac. Only runs when started by hand
+# (Actions -> Mac build -> Run workflow). It makes no release.
+name: Mac build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest          # Apple chip (M1 or newer)
+    timeout-minutes: 40
+    env:
+      LOG: ${{ github.workspace }}/mac-test-log.txt
+      APPDATA_GM: /Users/runner/Library/Application Support/GlassMacro
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python 3.13 from python.org (it has Tk, for the window)
+        run: |
+          curl -sSfLo py.pkg https://www.python.org/ftp/python/3.13.1/python-3.13.1-macos11.pkg
+          sudo installer -pkg py.pkg -target /
+          PY=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3
+          $PY -m venv venv
+          venv/bin/python -m pip install -q --upgrade pip
+          venv/bin/python -m pip install -q -r mac/requirements-mac.txt pyinstaller
+          venv/bin/python -c "import tkinter, customtkinter, Quartz, Vision; print('Tk', tkinter.TkVersion)"
+
+      - name: Real-Mac check, from the code (opens the window, closes after 10 s)
+        run: |
+          GLASSMAC_CLOSE_AFTER=10 perl -e 'alarm shift; exec @ARGV' 240 venv/bin/python mac/glassmacro_mac.py || echo "exit $?"
+          echo "===== mac-test-log (code) ====="
+          cat "$APPDATA_GM/mac-test/mac-test-log.txt" | tee "$LOG"
+          rm -rf "$APPDATA_GM"
+
+      - name: Build GlassMacro.app
+        run: |
+          venv/bin/pyinstaller --noconfirm --windowed --name GlassMacro \
+            --osx-bundle-identifier io.github.ariliux.glassmacro \
+            --icon glassmacro.ico --paths . \
+            --add-data "glassmacro.ico:." --add-data "auto_random.png:." --add-data "mac/fonts:fonts" \
+            --hidden-import glassmacro \
+            --collect-all customtkinter \
+            --collect-all Quartz --collect-all Vision --collect-all AppKit \
+            --collect-all Foundation --collect-all ApplicationServices --collect-all CoreText --collect-all objc \
+            mac/glassmacro_mac.py
+          codesign --force --deep -s - dist/GlassMacro.app
+          codesign --verify --deep --strict dist/GlassMacro.app && echo "signature ok"
+
+      - name: Real-Mac check, the finished app
+        run: |
+          GLASSMAC_CLOSE_AFTER=10 perl -e 'alarm shift; exec @ARGV' 240 dist/GlassMacro.app/Contents/MacOS/GlassMacro || echo "exit $?"
+          echo "===== mac-test-log (app) ====="
+          cat "$APPDATA_GM/mac-test/mac-test-log.txt" | tee -a "$LOG"
+          mkdir -p pages && cp "$APPDATA_GM"/mac-test/shot-*page-*.jpg pages/ 2>/dev/null || echo "no page pictures"
+
+      - name: Make GlassMacro.dmg
+        run: |
+          mkdir dmg
+          ditto dist/GlassMacro.app dmg/GlassMacro.app
+          ln -s /Applications dmg/Applications
+          cp mac/README-mac-app.txt "dmg/READ ME FIRST.txt"
+          hdiutil create -volname GlassMacro -srcfolder dmg -ov -format UDZO GlassMacro.dmg
+          ls -lh GlassMacro.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlassMacro-mac
+          path: |
+            GlassMacro.dmg
+            mac-test-log.txt
+            pages/
