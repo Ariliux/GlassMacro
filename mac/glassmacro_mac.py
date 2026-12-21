@@ -1276,6 +1276,16 @@ def patch(gm):
     eng_main = VisionEngine("en-US")
     gm.ocr_engine = lambda: eng_main
 
+    # Mac wording: the screen check and bug reports talk about the Mac, not Windows
+    _detect = gm.detect_preset
+
+    def detect_preset(*a, **k):
+        return [(key, ok, "Display scaling" if title == "Windows scaling" else title, note)
+                for key, ok, title, note in _detect(*a, **k)]
+    gm.detect_preset = detect_preset
+    gm.GlassMacro.DETECT_IDLE = gm.GlassMacro.DETECT_IDLE.replace("Windows scaling", "display scaling")
+    gm.windows_name = lambda: f"macOS {platform.mac_ver()[0] or '?'} ({platform.machine()})"
+
     def more():
         if "more" not in gm._AUTO:
             try:
