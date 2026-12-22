@@ -38,7 +38,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 import keyboard
 
-APP_NAME, APP_VER = "GlassMacro", "1.3.1"
+APP_NAME, APP_VER = "GlassMacro", "1.3.2"
 
 # Calibration lives in AppData, never beside the exe: a PyInstaller onefile
 # build unpacks to a temp folder that is deleted on exit, so anything saved
@@ -518,8 +518,10 @@ EMOJI_TAIL = re.compile(r"(?:^|\s):[A-Za-z0-9_+\-]+$")
 
 
 def chat_defaults():
-    return {"on": True, "start": "",
-            "rejoin": "glass wrap so hard :sob"}
+    # 1.3.2: OFF until you turn it on. "opt_in" marks settings saved since
+    # then, so a switch you turned on yourself stays on (_chat_opt_in)
+    return {"on": False, "start": "",
+            "rejoin": "glass wrap so hard :sob", "opt_in": True}
 
 
 # what the boxes said before 1.3.0. Still saved word for word = never changed
@@ -1517,6 +1519,228 @@ def _is_script(t):
     return len(g) >= 2 and len(g) >= len(_letters(t))
 
 
+# ---- 1.3.2 every language Roblox comes in. Per language, the words the AI
+# reads: Random, Grenade Launcher, the plain Grenade, the hub's Play button,
+# the Free For All tile, "Teleporting" and "Join this game!" (alternatives
+# split by |). Like the 1.3/1.3.1 names these are the usual words, never seen
+# on a real screen, so each one only counts where the screen's layout agrees.
+# Windows has no text reader for Hindi, Bengali, Georgian, Burmese, Khmer or
+# Sinhala: Rivals in those is found by its pictures, as it always was.
+LANG_WORDS = {
+    "es": ("aleatorio|al azar", "lanzagranadas", "granada", "jugar",
+           "todos contra todos|libre para todos",
+           "teletransportando|teletransporte",
+           "únete a este juego|unirse a este juego|unirse a esta partida"),
+    "pt": ("aleatório", "lança-granadas", "granada", "jogar",
+           "todos contra todos|cada um por si",
+           "teletransportando|teleportando",
+           "entre neste jogo|junte-se a este jogo|entrar neste jogo"),
+    "fr": ("aléatoire|au hasard", "lance-grenades", "grenade", "jouer",
+           "chacun pour soi|mêlée générale", "téléportation",
+           "rejoindre cette partie|rejoins cette partie|rejoindre ce jeu"),
+    "de": ("zufällig", "granatwerfer", "granate", "spielen",
+           "jeder gegen jeden", "teleportieren|wird teleportiert",
+           "diesem spiel beitreten|tritt diesem spiel bei"),
+    "it": ("casuale", "lanciagranate", "granata", "gioca",
+           "tutti contro tutti", "teletrasporto",
+           "unisciti a questo gioco|unisciti a questa partita"),
+    "tr": ("rastgele", "bombaatar|el bombası atar", "bomba|el bombası",
+           "oyna", "herkes herkese karşı", "ışınlanıyor|ışınlanma",
+           "bu oyuna katıl"),
+    "id": ("acak", "peluncur granat", "granat", "main|mainkan",
+           "bebas untuk semua|semua lawan semua",
+           "berteleportasi|teleportasi",
+           "gabung ke game ini|bergabunglah dengan game ini"),
+    "ms": ("rawak", "pelancar bom tangan|pelancar grenad",
+           "bom tangan|grenad", "main", "bebas untuk semua",
+           "sedang teleport", "sertai permainan ini"),
+    "pl": ("losowo|losowy|losowa", "granatnik", "granat", "graj",
+           "każdy na każdego|wszyscy na wszystkich",
+           "teleportowanie|teleportacja", "dołącz do tej gry"),
+    "vi": ("ngẫu nhiên", "súng phóng lựu", "lựu đạn", "chơi",
+           "hỗn chiến|tự do cho tất cả", "đang dịch chuyển",
+           "tham gia trò chơi này"),
+    "nl": ("willekeurig", "granaatwerper", "granaat", "spelen|speel",
+           "ieder voor zich|iedereen tegen iedereen", "teleporteren",
+           "doe mee aan dit spel|neem deel aan dit spel"),
+    "sq": ("rastësor|i rastësishëm", "hedhës granatash", "granatë", "luaj",
+           "të gjithë kundër të gjithëve", "duke u teleportuar",
+           "bashkohu në këtë lojë"),
+    "bs": ("nasumično", "bacač granata", "granata", "igraj",
+           "svi protiv svih", "teleportovanje|teleportiranje",
+           "pridruži se ovoj igri"),
+    "hr": ("nasumično", "bacač granata", "granata", "igraj",
+           "svi protiv svih", "teleportiranje", "pridruži se ovoj igri"),
+    "cs": ("náhodně|náhodný|náhodná", "granátomet", "granát", "hrát|hrej",
+           "všichni proti všem", "teleportování|teleportace",
+           "připoj se k této hře|připojit se ke hře"),
+    "sk": ("náhodne|náhodný|náhodná", "granátomet", "granát", "hrať|hraj",
+           "všetci proti všetkým", "teleportovanie|teleportácia",
+           "pripoj sa k tejto hre|pripojiť sa k hre"),
+    "sl": ("naključno", "metalec granat", "granata", "igraj",
+           "vsi proti vsem", "teleportiranje", "pridruži se tej igri"),
+    "da": ("tilfældig", "granatkaster", "granat", "spil", "alle mod alle",
+           "teleporterer|teleportering", "deltag i dette spil"),
+    "nb": ("tilfeldig", "granatkaster", "granat", "spill", "alle mot alle",
+           "teleporterer|teleportering", "bli med i dette spillet"),
+    "sv": ("slumpmässig|slumpmässigt", "granatkastare", "granat", "spela",
+           "alla mot alla", "teleporterar|teleportering",
+           "gå med i det här spelet|gå med i spelet"),
+    "fi": ("satunnainen", "kranaatinheitin", "kranaatti", "pelaa",
+           "kaikki kaikkia vastaan", "teleportataan|teleporttaus",
+           "liity tähän peliin"),
+    "et": ("juhuslik", "granaadiheitja", "granaat", "mängi",
+           "kõik kõigi vastu", "teleporteerumine", "liitu selle mänguga"),
+    "lv": ("nejaušs|nejauši", "granātmetējs", "granāta", "spēlēt|spēlē",
+           "visi pret visiem", "teleportēšana", "pievienojies šai spēlei"),
+    "lt": ("atsitiktinis|atsitiktinai", "granatsvaidis", "granata",
+           "žaisti|žaisk", "visi prieš visus",
+           "teleportuojama|teleportavimas", "prisijunk prie šio žaidimo"),
+    "hu": ("véletlenszerű|véletlen", "gránátvető", "gránát",
+           "játék|játssz", "mindenki mindenki ellen", "teleportálás",
+           "csatlakozz ehhez a játékhoz"),
+    "ro": ("aleatoriu", "lansator de grenade", "grenadă", "joacă",
+           "toți contra toți|fiecare pentru el", "teleportare",
+           "alătură-te acestui joc"),
+    "fil": ("random", "grenade launcher|panghagis ng granada", "granada",
+            "maglaro|laro", "lahat laban sa lahat", "nagte-teleport",
+            "sumali sa larong ito"),
+    "ru": ("случайно|случайный|случайное|рандом", "гранатомёт|гранатомет",
+           "граната", "играть", "каждый сам за себя|все против всех",
+           "телепортация", "присоединиться к этой игре|присоединиться к игре"),
+    "uk": ("випадково|випадкова|випадковий", "гранатомет", "граната",
+           "грати", "кожен сам за себе|всі проти всіх", "телепортація",
+           "приєднатися до цієї гри|приєднатися до гри"),
+    "bg": ("случаен|произволно|случайно", "гранатомет", "граната", "играй",
+           "всеки срещу всеки", "телепортиране",
+           "присъедини се към тази игра"),
+    "sr": ("насумично", "бацач граната", "граната", "играј",
+           "сви против свих", "телепортовање", "придружи се овој игри"),
+    "kk": ("кездейсоқ", "гранатомет", "граната", "ойнау",
+           "бәрі бәріне қарсы", "телепортация", "осы ойынға қосылу"),
+    "el": ("τυχαίο|τυχαία", "εκτοξευτής χειροβομβίδων", "χειροβομβίδα",
+           "παίξε|παιχνίδι", "όλοι εναντίον όλων", "τηλεμεταφορά",
+           "μπες σε αυτό το παιχνίδι|συμμετοχή στο παιχνίδι"),
+    "ja": ("ランダム", "グレネードランチャー", "グレネード", "プレイ",
+           "フリーフォーオール|個人戦|バトルロイヤル", "テレポート中",
+           "このゲームに参加"),
+    "ko": ("무작위|랜덤", "유탄발사기|그레네이드런처|수류탄발사기", "수류탄",
+           "플레이", "개인전|자유대전", "텔레포트중|순간이동중",
+           "이게임에참가|이게임에참여"),
+    "zh": ("随机|隨機", "榴弹发射器|榴彈發射器", "手榴弹|手榴彈",
+           "开始|開始|游玩|遊玩", "自由混战|自由混戰|个人竞技|個人競技",
+           "传送中|傳送中", "加入此游戏|加入這個遊戲|加入此遊戲"),
+    "th": ("สุ่ม", "เครื่องยิงลูกระเบิด|ปืนยิงลูกระเบิด",
+           "ระเบิดมือ|ลูกระเบิด", "เล่น", "ตัวใครตัวมัน", "กำลังเทเลพอร์ต",
+           "เข้าร่วมเกมนี้"),
+    "ar": ("عشوائي", "قاذفة القنابل|قاذفة قنابل|قاذف القنابل",
+           "قنبلة|قنبلة يدوية", "العب|لعب", "الكل ضد الكل", "جار النقل",
+           "انضم إلى هذه اللعبة"),
+}
+(LW_RANDOM, LW_LAUNCHER, LW_GRENADE, LW_PLAY, LW_FFA, LW_TELEPORT,
+ LW_JOIN) = range(7)
+
+
+def _lang_words(i, script):
+    """Column i of LANG_WORDS: the Latin ones as _letters (script False),
+    or the ones in other letters as written (script True); no repeats."""
+    out = []
+    for row in LANG_WORDS.values():
+        for a in row[i].split("|"):
+            if _is_script(a) != script:
+                continue
+            w = a if script else _letters(a)
+            if w and w not in out:
+                out.append(w)
+    return tuple(out)
+
+
+def _more(old, new):
+    return tuple(old) + tuple(w for w in new if w not in old)
+
+
+RANDOM_WORDS = _more(RANDOM_WORDS, _lang_words(LW_RANDOM, False))
+LAUNCHER_WORDS = _more(LAUNCHER_WORDS, _lang_words(LW_LAUNCHER, False))
+GRENADE_WORDS = _more(GRENADE_WORDS, _lang_words(LW_GRENADE, False))
+SCRIPT_RANDOM = _more(SCRIPT_RANDOM, _lang_words(LW_RANDOM, True))
+SCRIPT_LAUNCHER = _more(SCRIPT_LAUNCHER, _lang_words(LW_LAUNCHER, True))
+SCRIPT_GRENADE = _more(SCRIPT_GRENADE, _lang_words(LW_GRENADE, True))
+SCRIPT_LANGS = _more(SCRIPT_LANGS, ("uk", "bg", "sr", "kk", "el"))
+PLAY_WORDS = _more(("play",), _lang_words(LW_PLAY, False))
+PLAY_SCRIPT = _lang_words(LW_PLAY, True)
+FFA_WORDS = _lang_words(LW_FFA, False)
+FFA_SCRIPT = _lang_words(LW_FFA, True)
+TELEPORT_WORDS = _more(("teleporting",), _lang_words(LW_TELEPORT, False))
+TELEPORT_SCRIPT = _lang_words(LW_TELEPORT, True)
+JOIN_WORDS = _lang_words(LW_JOIN, False)
+JOIN_SCRIPT = _lang_words(LW_JOIN, True)
+PHRASE_MATCH = 0.82           # a Latin phrase this close (a letter or two off)
+
+
+def phrase_hits(words, phrases, min_h=0.0):
+    """Where one of `phrases` (_letters, no spaces) reads on one line, as one
+    word or a few side by side: [(cx, cy, h, score)], the best first. Words
+    of one line a big gap apart never join."""
+    lines = {}
+    for t, x, y, ww, hh, key in words:
+        lt = _letters(t)
+        if lt and hh >= min_h:
+            lines.setdefault(key, []).append((x, y, ww, hh, lt))
+    hits = []
+    for ws in lines.values():
+        ws.sort(key=lambda v: v[0])
+        for i in range(len(ws)):
+            text = ""
+            for j in range(i, min(len(ws), i + 7)):
+                if j > i and ws[j][0] - (ws[j - 1][0] + ws[j - 1][2]) \
+                        > 2.5 * max(ws[j][3], ws[j - 1][3]):
+                    break
+                text += ws[j][4]
+                for p in phrases:
+                    if abs(len(text) - len(p)) > max(2, len(p) // 4):
+                        continue
+                    r = difflib.SequenceMatcher(None, text, p).ratio()
+                    if r >= PHRASE_MATCH:
+                        x0, x1 = ws[i][0], ws[j][0] + ws[j][2]
+                        hh = max(v[3] for v in ws[i:j + 1])
+                        cy = sum(v[1] + v[3] / 2 for v in ws[i:j + 1]) \
+                            / (j - i + 1)
+                        hits.append(((x0 + x1) / 2, cy, hh, r, x1 - x0))
+    # the closest first, and of those the whole phrase over a piece of it
+    hits.sort(key=lambda v: (-v[3], -v[4]))
+    return [v[:4] for v in hits]
+
+
+def _cyr_junk(t):
+    """How Windows' English reader writes a word in Cyrillic: Latin look-
+    alikes with capitals inside a word ("rpaHaTOMeT" for "Гранатомёт").
+    Never a real name - "Lance-Grenades" is two words. Such junk is only
+    held against the English names: as junk it is the Czech "Granatomet"."""
+    for run in re.findall(r"[^\W\d_]+", str(t)):
+        low = False
+        for c in run:
+            if c.islower():
+                low = True
+            elif c.isupper() and low:
+                return True
+    return False
+
+
+def other_lang_words(bgr, passes=AUTO_PASSES):
+    """read_words with each reader for a language not in Latin letters this
+    PC has (none on most PCs): Rivals in Russian, Japanese, Greek..."""
+    words = []
+    for tag, eng in ocr_engines_more():
+        words += read_words(bgr, passes, eng, tag)
+    return words
+
+
+def script_phrase_hits(words, names, min_h=0.0):
+    """script_hits for a phrase in other letters, big enough: [(cx, cy, h)]."""
+    return [(cx, cy, h) for cx, cy, h, _s, _n in script_hits(words, names)
+            if h >= min_h]
+
+
 def _rtl(g):
     return sum(unicodedata.bidirectional(c) in ("R", "AL") for c in g) \
         > len(g) / 2
@@ -1562,10 +1786,17 @@ def script_hits(words, names, avoid=()):
         for name, g in want:
             if len(set(g) & set(text)) < len(set(g)) / 2:
                 continue                         # another script, or chat
+            sm = difflib.SequenceMatcher(None, "", g)
             for size in range(max(1, len(g) - 2), len(g) + 3):
                 for i in range(max(1, len(text) - size + 1)):
                     piece = text[i:i + size]
-                    r = difflib.SequenceMatcher(None, piece, g).ratio()
+                    # quick_ratio is never below ratio: a piece that can't
+                    # pass, or can't beat the best one, isn't compared in full
+                    sm.set_seq1(piece)
+                    top = sm.quick_ratio()
+                    if top < SCRIPT_MATCH or (best and top <= best[0]):
+                        continue
+                    r = sm.ratio()
                     if best is None or r > best[0]:
                         best = (r, i, i + len(piece), name)
         if best is None or best[0] < SCRIPT_MATCH:
@@ -1728,11 +1959,13 @@ def _find_in(gray, words):
     lines = {}
     for t, x, y, ww, hh, key in words:
         low = _letters(t)
-        if len(low) < 3:
-            continue
+        if len(low) < 3 or _is_script(t):
+            continue        # 1.3.2: a word in other letters (Russian...) is
+                            # script_hits' - as look-alike Latin letters it
+                            # matched the Czech "Granatomet" a little off
         # the name it is a piece of - in English, or in another language
         m, full = None, None
-        for name in LAUNCHER_WORDS:
+        for name in (LAUNCHER_WORDS[:1] if _cyr_junk(t) else LAUNCHER_WORDS):
             mm = difflib.SequenceMatcher(None, low, name).find_longest_match(
                 0, len(low), 0, len(name))
             if m is None or mm.size > m.size:
@@ -1996,6 +2229,7 @@ def roblox_running():
 # Without this the macro sat on "Paused" forever - fatal for an overnight run.
 ROBLOX_GONE_AFTER = 45.0
 ROBLOX_REOPENS_PER_HOUR = 3       # never a crash-and-relaunch loop
+RECONNECTS_PER_HOUR = 6           # presses of Reconnect: then it waits
 # Running with no window this long = stuck (crash box, never-exited client).
 ROBLOX_STUCK_AFTER = 90.0
 # The game picture not changing AT ALL for this long, while the macro keeps
@@ -2273,12 +2507,19 @@ def read_play_button(img):
     green = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV),
                         (35, 110, 120), (80, 255, 255))
     up = 2.0
-    for lim in (170, 140):
+    # 1.3.2: "Play" in any language - this PC's main reader first, then its
+    # readers for languages not in Latin letters (if it has any)
+    readers = [None] + [e for _tag, e in ocr_engines_more()]
+    for eng, lim in [(e, lim) for e in readers for lim in (170, 140)]:
         big = cv2.resize(white_text(crop, lim), None, fx=up, fy=up,
                          interpolation=cv2.INTER_CUBIC)
-        for t, x, y, ww, hh, _ in ocr_words(big):
-            if _letters(t) != "play":
-                continue
+        got = ocr_words(big, eng)
+        boxes = [(x, y, ww, hh) for t, x, y, ww, hh, _ in got
+                 if _letters(t) in PLAY_WORDS]
+        if eng is not None:
+            boxes += [(cx - hh, cy - hh / 2, 2 * hh, hh) for cx, cy, hh
+                      in script_phrase_hits(got, PLAY_SCRIPT)]
+        for x, y, ww, hh in boxes:
             x, y, ww, hh = x / up, y / up, ww / up, hh / up
             cx, cy = x0 + x + ww / 2, y0 + y + hh / 2
             if not PLAY_WORD_H[0] <= hh <= PLAY_WORD_H[1]:
@@ -2317,7 +2558,8 @@ def find_ffa_title(bgr=None):
     if bgr is None:
         bgr = np.ascontiguousarray(np.array(ImageGrab.grab())[:, :, ::-1])
     vw = bgr.shape[1] * VIRT_H / max(1, bgr.shape[0])
-    words = [(x, y, w, h, _letters(t)) for t, x, y, w, h, _ in read_words(bgr)
+    every = read_words(bgr)
+    words = [(x, y, w, h, _letters(t)) for t, x, y, w, h, _ in every
              if h >= FFA_TITLE_MIN_H and _letters(t) in ("free", "for", "all")]
     best = None
     for fx, fy, fw, fh, ft in words:
@@ -2337,6 +2579,17 @@ def find_ffa_title(bgr=None):
             continue
         if best is None or fh > best[2]:
             best = (cx, cy, fh)
+    if best is None:
+        # 1.3.2: Rivals in another language - its name for Free For All
+        hits = [(cx, cy, h) for cx, cy, h, _r
+                in phrase_hits(every, FFA_WORDS, FFA_TITLE_MIN_H)]
+        if FFA_SCRIPT and ocr_engines_more():
+            hits += script_phrase_hits(other_lang_words(bgr), FFA_SCRIPT,
+                                       FFA_TITLE_MIN_H)
+        for cx, cy, h in hits:
+            if (0.2 * vw < cx < 0.8 * vw and 0.15 * VIRT_H < cy < 0.95 * VIRT_H
+                    and (best is None or h > best[2])):
+                best = (cx, cy, h)
     return (best[0], best[1]) if best else None
 
 
@@ -2364,10 +2617,15 @@ def read_after_ffa(bgr=None):
         bgr = np.ascontiguousarray(np.array(ImageGrab.grab())[:, :, ::-1])
     vw = bgr.shape[1] * VIRT_H / max(1, bgr.shape[0])
     lines = {}
-    for t, x, y, w, h, line in read_words(bgr):
+    every = read_words(bgr)
+    if any(r for *_c, r in phrase_hits(every, TELEPORT_WORDS,
+                                       JOIN_TEXT_MIN_H)) or any(
+            h >= JOIN_TEXT_MIN_H and ("teleport" in _letters(t)
+                                      or "teletransport" in _letters(t))
+            for t, _x, _y, _w, h, _l in every):
+        return ("teleport", None)
+    for t, x, y, w, h, line in every:
         lt = _letters(t)
-        if lt and h >= JOIN_TEXT_MIN_H and _like(t, "teleporting") >= 0.8:
-            return ("teleport", None)
         if lt in ("join", "this", "game") and h >= JOIN_TEXT_MIN_H:
             lines.setdefault(line, {})[lt] = (x, y, w, h)
     for ws in lines.values():
@@ -2383,6 +2641,17 @@ def read_after_ffa(bgr=None):
         if not (0.3 * vw < cx < 0.8 * vw and 0.4 * VIRT_H < cy < 0.85 * VIRT_H):
             continue
         return ("join", (cx, cy + JOIN_TEXT_TO_BUTTON * th))
+    # 1.3.2: Rivals in another language - "Join this game!" in it
+    hits = [(cx, cy, h) for cx, cy, h, _r
+            in phrase_hits(every, JOIN_WORDS, JOIN_TEXT_MIN_H)]
+    if ocr_engines_more():
+        more = other_lang_words(bgr)
+        if script_phrase_hits(more, TELEPORT_SCRIPT, JOIN_TEXT_MIN_H):
+            return ("teleport", None)
+        hits += script_phrase_hits(more, JOIN_SCRIPT, JOIN_TEXT_MIN_H)
+    for cx, cy, h in hits:
+        if 0.3 * vw < cx < 0.8 * vw and 0.4 * VIRT_H < cy < 0.85 * VIRT_H:
+            return ("join", (cx, cy + JOIN_TEXT_TO_BUTTON * h))
     return None
 
 
@@ -2458,10 +2727,16 @@ def held_name_is(t):
     if len(low) < 3:
         return None
     en = difflib.SequenceMatcher(None, low, "grenadelauncher").ratio()
-    tr = max(difflib.SequenceMatcher(None, low, _letters(w)).ratio()
-             for w in LAUNCHER_WORDS[1:])
-    if "aunch" in low or en >= 0.7 or tr >= 0.8:
+    tr = 0.0 if _cyr_junk(t) else max(
+        difflib.SequenceMatcher(None, low, _letters(w)).ratio()
+        for w in LAUNCHER_WORDS[1:])
+    # 1.3.2: the plain grenade ("Granat" is 0.8 like the Polish "Granatnik")
+    gr = max(difflib.SequenceMatcher(None, low, _letters(g)).ratio()
+             for g in GRENADE_WORDS)
+    if "aunch" in low or en >= 0.7 or (tr >= 0.8 and tr > gr):
         return "launcher"
+    if gr == 1.0 and tr < 1.0:
+        return "other"                  # exactly a plain grenade's name
     if en < 0.66 and tr < 0.75:
         return "other"
     return None
@@ -2640,6 +2915,93 @@ def find_reconnect():
         if best is None or cx > best[0]:
             best = (float(cx), float(cy))
     return best
+
+
+# ---- 1.3.2 what Roblox's message SAYS. The box above looks the same for a
+# lost connection and for a kick or a ban, and the macro used to press
+# Reconnect on all of them. Now it reads the message first, and only rejoins
+# when Roblox's own error code (Enum.ConnectionError) says the connection or
+# the server went away. Everything else - a kick, a ban, "idle", a code not
+# listed here, a message it can't read - ends the run.
+LOST_CODES = frozenset((
+    260, 261, 262, 266, 272, 277, 279, 290,     # packets lost, timed out
+    284, 285, 296, 297, 298, 303,               # client / network failure
+    274, 275, 288, 289, 301, 302,               # the server shut down
+    276,                                        # you joined on another device
+    280,                                        # Roblox updated: a restart helps
+    516, 517, 518, 522, 526, 529,               # couldn't join: ended, full...
+    769, 771, 772, 775,                         # a teleport that didn't work
+    1025, 1026, 1027, 1028, 1029, 1030))        # network transport
+# "(Error Code: 277)" - in any language it's words, a colon and the number,
+# in brackets (a reader may miss one of them). Three digits at least, in the
+# ranges Roblox uses, so a score on a dark map is never taken for one
+NOTICE_CODE = re.compile(r"\([^()\d]{2,40}[:\uff1a]\s*(\d{3,4})\b|"
+                         r"[^\W\d_][^()\d]{1,40}[:\uff1a]\s*(\d{3,4})\s*\)")
+NOTICE_RANGES = ((256, 399), (512, 699), (768, 799), (1024, 1099))
+NOTICE_TITLES = ("disconnected", "connectionfailed", "connectionerror",
+                 "joinerror", "teleportfailed", "kicked", "banned")
+# these words end the run whatever the code says
+KICK_WORDS = re.compile(
+    r"\b(?:kick(?:ed)?|ban(?:s|ned)?|suspended|suspension|moderat\w*|"
+    r"cheat\w*|anti-?cheat|exploit\w*|unexpected client|idle)\b", re.I)
+KICK_CODES = frozenset((263, 267, 268, 273, 278, 281, 282, 286, 287, 291,
+                        299, 300, 304, 305, 306, 309, 600))
+NOTICE_EVERY = 5.0            # look for a kick message this often in a run
+
+
+def judge_notice(lines):
+    """What the text lines of Roblox's message mean: (kind, code, text), or
+    None if they aren't one. kind: "lost" (rejoining is fine), "kick" (kicked
+    or banned) or "unsure" (stop as well: it can't be told from a kick)."""
+    lines = [" ".join(str(ln).split()) for ln in lines]
+    lines = [ln for ln in lines if ln]
+    text = " ".join(lines)
+    codes = [int(m.group(1) or m.group(2)) for m in NOTICE_CODE.finditer(text)]
+    codes = [c for c in codes if any(a <= c <= b for a, b in NOTICE_RANGES)]
+    code = codes[-1] if codes else None         # the code is the last line
+    titled = any(_letters(ln) in NOTICE_TITLES for ln in lines[:3])
+    if code is None and not titled:
+        return None
+    if KICK_WORDS.search(text) or code in KICK_CODES:
+        kind = "kick"
+    elif code in LOST_CODES:
+        kind = "lost"
+    else:
+        kind = "unsure"
+    return kind, code, text
+
+
+def read_notice(bgr=None):
+    """judge_notice of Roblox's own message box in the middle of the screen,
+    or None: no box, the game is running, or no text recognition. About 50 ms.
+    Read from the real pixels: on a big screen Roblox may draw it small."""
+    if ocr_engine() is None:
+        return None
+    if bgr is None:
+        try:
+            bgr = np.array(ImageGrab.grab())[:, :, ::-1]
+        except Exception:
+            return None
+    h, w = bgr.shape[:2]
+    if h < 200 or w < 200 or float(bgr[::4, ::4].mean()) > DIALOG_DARK:
+        return None                             # not dimmed: the game is on
+    s = h / VIRT_H
+    # the box is 600x350 around the middle, more with Windows scaling
+    k = max(1.0, s, display_scaling() / 100.0)
+    x0, x1 = int(w / 2 - 310 * k), int(w / 2 + 310 * k)
+    y0, y1 = int(h / 2 - 200 * k), int(h / 2 + 170 * k)
+    crop = np.ascontiguousarray(bgr[max(0, y0):y1, max(0, x0):x1])
+    for up in ((2, 3) if s >= 1.0 else (3, 4)):
+        big = cv2.cvtColor(cv2.resize(crop, None, fx=up, fy=up,
+                                      interpolation=cv2.INTER_CUBIC),
+                           cv2.COLOR_BGR2GRAY)
+        rows = {}
+        for t, _x, _y, _w, _h, line in ocr_words(big):
+            rows.setdefault(line, []).append(t)
+        got = judge_notice([" ".join(r) for r in rows.values()])
+        if got and got[1] is not None:
+            return got
+    return got
 
 
 def save_event_shot(tag, pos=None):
@@ -2889,6 +3251,7 @@ def round_box(w, h, fill, border, bg=None, radius=8, ss=4):
 REPO = "Ariliux/GlassMacro"
 RELEASES_URL = f"https://github.com/{REPO}/releases/latest"
 ISSUES_NEW_URL = f"https://github.com/{REPO}/issues/new"
+DISCORD_URL = "https://discord.gg/BPVF43sKrW"   # 1.3.2: the GlassMacro server
 # By the repo's permanent number, not its name: if the account were ever
 # renamed or deleted, someone could register "Ariliux" again and publish a
 # fake GlassMacro - the number can never be re-registered.
@@ -4387,12 +4750,21 @@ class GlassMacro(ctk.CTk):
                     dst[k] = v
         if not isinstance(self.settings, dict):
             self.settings = {}
+        old_chat = self.settings.get("chat")
+        old_chat = old_chat if (isinstance(old_chat, dict)
+                                and "opt_in" not in old_chat) else None
         fill(self.settings, {"webhook": webhook_defaults(),
                              "chat": chat_defaults()})
         ch, new = self.settings["chat"], chat_defaults()
         for k, old in OLD_CHAT_DEFAULTS.items():
             if ch.get(k) == old:
                 ch[k] = new[k]
+        # 1.3.2: chat was ON for everyone before. Nobody who left the messages
+        # alone ever chose that, so for them it goes off, once. Someone who
+        # typed their own message wanted it: theirs stays as it was.
+        if old_chat is not None and all(ch.get(k) == new[k]
+                                        for k in ("start", "rejoin")):
+            ch["on"] = False
 
     # ---------------------------------------------------------------- ui --
     def _set_icon(self):
@@ -6520,7 +6892,7 @@ class GlassMacro(ctk.CTk):
     FEED_FILTERS = {
         "All": None,
         "Loadouts": ("pick", "miss"),
-        "Problems": ("err", "reopen", "reopenstop", "frozen", "frozenstop",
+        "Problems": ("err", "kicked", "reopen", "reopenstop", "frozen", "frozenstop",
                      "noin", "disc", "restart",
                      "nofs", "scaling", "screen", "needsetup", "updfail",
                      "pause"),
@@ -7337,7 +7709,7 @@ class GlassMacro(ctk.CTk):
     HOOK_EVENTS = (
         ("start_stop", "Run starts and stops", None),
         ("hourly", "Every full hour of playtime", None),
-        ("error", "Stopped by an error", "error"),
+        ("error", "Stopped by an error, a kick or a ban", "error"),
         ("stuck", "Stuck: Roblox won't stay open, or can't get into a match",
          "stuck"),
         ("paused", "Paused for 10 minutes or more", "paused"),
@@ -7880,8 +8252,14 @@ class GlassMacro(ctk.CTk):
         link = ctk.CTkLabel(sp, text="Release notes on GitHub ›",
                             text_color=ACCENT, font=self.F(11, semi=True),
                             height=16, cursor="hand2")
-        link.pack(pady=(16, 8))
+        link.pack(pady=(16, 4))
         link.bind("<Button-1>", lambda _e: self._open_release_page())
+        # 1.3.2: the GlassMacro Discord - help, bug reports, betas
+        dlink = ctk.CTkLabel(sp, text="Join the Discord ›",
+                             text_color=ACCENT, font=self.F(11, semi=True),
+                             height=16, cursor="hand2")
+        dlink.pack(pady=(0, 8))
+        dlink.bind("<Button-1>", lambda _e: self._open_discord())
 
     # ---- 1.3 Misc page: theme, font, chat messages, fun numbers ---------
     FONT_NORMAL = "Normal"
@@ -7974,7 +8352,7 @@ class GlassMacro(ctk.CTk):
         self.sw_chat = self._switch_row(
             card, "Chat messages",
             "Says something in Rivals chat: presses /, types it, then Enter.",
-            first=True, on=ch.get("on", True) is not False,
+            first=True, on=ch.get("on") is True,
             command=self._chat_switched)
         self.e_chat = {}
         self._chat_jobs = {}
@@ -8181,7 +8559,7 @@ class GlassMacro(ctk.CTk):
         """Say the `kind` message ("start" or "rejoin") in Rivals chat, if
         chat is on and the message isn't empty. Worker thread only."""
         ch = self.settings.get("chat")
-        if not isinstance(ch, dict) or ch.get("on") is False:
+        if not isinstance(ch, dict) or ch.get("on") is not True:
             return False
         text = clean_chat(ch.get(kind, ""))
         if not text:
@@ -8601,7 +8979,7 @@ class GlassMacro(ctk.CTk):
             self._warn_display()             # logs, and repaints the header
             self._paint_guide_warning()
 
-    def _notify(self, headline, details):
+    def _notify(self, headline, details, settings=True):
         """Windows' warning pop-up with the Foreground sound - at most one a
         minute, and never two at once. On its own thread, so the window and
         the macro carry on behind it."""
@@ -8614,7 +8992,8 @@ class GlassMacro(ctk.CTk):
 
         def run():
             try:
-                choice = pop.show("GlassMacro", headline, details)
+                choice = pop.show("GlassMacro", headline, details,
+                                  settings_button=settings)
             except Exception as exc:
                 self._ui(lambda e=str(exc): self.log(
                     f"could not show the warning pop-up: {e}"))
@@ -8740,6 +9119,12 @@ class GlassMacro(ctk.CTk):
         """The header link: ask again, the same way."""
         self._update_asked = False
         self._ask_update()
+
+    def _open_discord(self):
+        try:
+            os.startfile(DISCORD_URL)
+        except Exception as exc:
+            self.log(f"could not open the Discord link: {exc}")
 
     def _open_release_page(self):
         try:
@@ -9229,6 +9614,14 @@ class GlassMacro(ctk.CTk):
     # First match wins, so the more specific phrases come first. "{n}" in a
     # detail is filled with the first number in the log line.
     STATUS_RULES = (
+        ("RUN ENDED - Roblox says", "Kicked or banned",
+         "Roblox kicked you, so it stopped for good. The Log page has the "
+         "message.", "RED", None),
+        ("RUN ENDED - ", "Stopped, not rejoining",
+         "It couldn't be sure this wasn't a kick. The Log page says more.",
+         "RED", None),
+        ("Roblox keeps disconnecting", "Roblox keeps disconnecting",
+         "Waiting a while before it tries again.", "RED", None),
         ("stopped on an error", "Stopped on an error",
          "The Log page says what happened.", "RED", None),
         ("Roblox closed - reopening Rivals", "Reopening Rivals",
@@ -9351,6 +9744,12 @@ class GlassMacro(ctk.CTk):
     # use {n} like above. Lines that match nothing stay out of the feed - they
     # are still on the Log page and in log.txt.
     FEED_RULES = (
+        ("RUN ENDED - Roblox says", "kicked", "×", "RED",
+         "Kicked or banned", "stopped, not rejoining"),
+        ("RUN ENDED - ", "kicked", "×", "RED",
+         "Stopped, not rejoining", "this may be a kick"),
+        ("Roblox keeps disconnecting", "reopenstop", "×", "RED",
+         "Roblox keeps disconnecting", "waiting before it tries again"),
         ("stopped on an error", "err", "×", "RED",
          "Stopped on an error", "see the Log page"),
         ("Roblox closed - reopening Rivals", "reopen", "!", "AMBER",
@@ -9449,6 +9848,8 @@ class GlassMacro(ctk.CTk):
     # Lifetime stats and Discord alerts: (needle, key), first match wins.
     # Read by _events_from_log; counters only move during a real run.
     EVENT_RULES = (
+        ("RUN ENDED - ", "kicked"),
+        ("Roblox keeps disconnecting", "disc_gave_up"),
         ("stopped on an error", "error"),
         ("Roblox keeps closing", "gave_up"),
         ("Roblox keeps freezing", "froze_gave_up"),
@@ -9465,7 +9866,8 @@ class GlassMacro(ctk.CTk):
     )
     # event key -> the stats.json counter it bumps
     STAT_OF = {"error": "errors", "gave_up": "reopen_giveups",
-               "froze_gave_up": "reopen_giveups", "frozen": "roblox_restarts",
+               "froze_gave_up": "reopen_giveups",
+               "disc_gave_up": "reopen_giveups", "frozen": "roblox_restarts",
                "no_join": "join_failures", "reopen": "roblox_reopens",
                "restart": "roblox_restarts", "reconnect": "reconnects",
                "quiet": "quiet_stretches", "skipped": "skipped_picks"}
@@ -9473,7 +9875,8 @@ class GlassMacro(ctk.CTk):
     HOOK_GROUP = {"start": "start_stop", "stop": "start_stop",
                   "closed": "start_stop", "hourly": "hourly",
                   "error": "error", "gave_up": "stuck", "no_join": "stuck",
-                  "froze_gave_up": "stuck", "frozen": "recover",
+                  "froze_gave_up": "stuck", "disc_gave_up": "stuck",
+                  "frozen": "recover",
                   "paused10": "paused", "reopen": "recover",
                   "restart": "recover", "reconnect": "recover",
                   "updated": "updated"}
@@ -9596,6 +9999,8 @@ class GlassMacro(ctk.CTk):
                      "the run carries on."),
         "gave_up": ("Roblox kept closing",
                     "It won't be reopened again this hour."),
+        "disc_gave_up": ("Roblox keeps disconnecting",
+                         "It waits a while before it tries again."),
         "no_join": ("Couldn't join a match",
                     "Tried 3 times - it keeps trying."),
         "reopen": ("Reopened Rivals",
@@ -9650,6 +10055,10 @@ class GlassMacro(ctk.CTk):
         if key == "error":
             # the worker has stopped; the stop alert carries this
             self._end_reason, self._end_detail = "error", detail
+            return
+        if key == "kicked":
+            self._end_reason = "kicked"
+            self._end_detail = detail.replace("RUN ENDED - ", "", 1)
             return
         if key in self.HOOK_GROUP:
             self._hook(key, detail)
@@ -9772,7 +10181,7 @@ class GlassMacro(ctk.CTk):
             events = wh.get("events")
             events = events if isinstance(events, dict) else {}
             group = self.HOOK_GROUP.get(kind)
-            if (kind == "stop" and self._end_reason == "error"
+            if (kind == "stop" and self._end_reason in ("error", "kicked")
                     and events.get("error")):
                 group = "error"
             if not group or not events.get(group):
@@ -9808,6 +10217,9 @@ class GlassMacro(ctk.CTk):
             secs = ran if ran is not None else live
             if kind == "stop" and self._end_reason == "error":
                 title, colour = "Stopped by an error", HOOK_RED
+                desc = detail or "The log says what happened."
+            elif kind == "stop" and self._end_reason == "kicked":
+                title, colour = "Stopped: kicked or disconnected", HOOK_RED
                 desc = detail or "The log says what happened."
             elif kind == "closed":
                 title, desc = "GlassMacro was closed", "The run ended with it."
@@ -10903,6 +11315,8 @@ class GlassMacro(ctk.CTk):
                         return True
                     if self._picker_up_now() or find_reconnect():
                         return False
+                    if self._kick_check(log, NOTICE_EVERY):
+                        return False
                 except Exception:
                     pass
                 if just_started and not told_slow and waited >= LOAD_SLOW:
@@ -10940,6 +11354,99 @@ class GlassMacro(ctk.CTk):
         self._reopen_gave_up = False
         return True
 
+    def _reconnect_allowed(self, log):
+        """Use up one of the hour's RECONNECTS_PER_HOUR presses of Reconnect.
+        Before 1.3.2 nothing limited them. False (said once) when they're used
+        up: the run waits, pressing nothing, until one is an hour old."""
+        now = time.time()
+        recent = [t for t in getattr(self, "_reconns", []) if now - t < 3600]
+        if len(recent) >= RECONNECTS_PER_HOUR:
+            if not getattr(self, "_reconn_gave_up", False):
+                self._reconn_gave_up = True
+                log("Roblox keeps disconnecting - not reconnecting again "
+                    "for a while")
+            return False
+        self._reconns = recent + [now]
+        self._reconn_gave_up = False
+        return True
+
+    def _end_run(self, log, notice):
+        """Roblox's message isn't a lost connection: end the run for good.
+        Nothing starts again until you press Start yourself."""
+        kind, code, text = notice or ("unsure", None, "")
+        said = f': "{text[:200]}"' if text else ""
+        if kind == "kick":
+            log(f"RUN ENDED - Roblox says you were kicked or banned{said}")
+            head = "GlassMacro stopped: you were kicked or banned"
+        elif text:
+            log("RUN ENDED - this may be a kick, not a lost connection, so "
+                f"it won't rejoin{said}")
+            head = "GlassMacro stopped: this may be a kick"
+        else:
+            log("RUN ENDED - disconnected, and it couldn't read why, so it "
+                "won't rejoin")
+            head = "GlassMacro stopped: Roblox disconnected"
+        try:
+            shot = save_event_shot("kicked") if self.sw_shots.get() else None
+        except Exception:
+            shot = None
+        if shot:
+            log(f"  saved {shot}")
+        self.running = False
+        more = (f"Roblox said: {text[:300]}\n\n" if text else
+                "It couldn't read Roblox's message.\n\n")
+        self._ui(lambda: self._notify(
+            head, more + "It won't rejoin by itself. Check what happened "
+            "before you press Start again.",
+            settings=False))
+
+    def _kick_check(self, log, every=0.0):
+        """Is Roblox's message for a kick, a ban or something it can't place
+        on screen? Then the run ends: True. A plain lost connection is left
+        to the reconnect code. every: at most this often."""
+        now = time.time()
+        if now - getattr(self, "_notice_at", 0.0) < every:
+            return False
+        self._notice_at = now
+        try:
+            got = read_notice()
+        except Exception:
+            got = None
+        if not got or got[0] == "lost":
+            return False
+        if got[0] == "unsure" and got[1] is None:
+            # a title but no code: maybe still fading in, look once more
+            time.sleep(0.7)
+            try:
+                got = read_notice()
+            except Exception:
+                got = None
+            if not got or got[0] == "lost":
+                return False
+        self._end_run(log, got)
+        return True
+
+    def _read_dialog(self, log):
+        """The Reconnect / Retry box is up: read it before pressing anything.
+        "lost": surely a lost connection, go on. "gone": the box went away by
+        itself, nothing to press. "ended": anything else - the run is over."""
+        got = None
+        for i in range(4):                      # it fades in: a few looks
+            if i:
+                time.sleep(0.5)
+            try:
+                got = read_notice() or got
+            except Exception:
+                pass
+            if got and got[1] is not None:
+                break
+        if got and got[0] == "lost":
+            return "lost"
+        if (got is None or got[1] is None) and not find_reconnect():
+            return "gone"
+        self._end_run(log, got)
+        return "ended"
+
     def _frozen_check(self, log):
         """Restart Roblox if its picture hasn't moved for FROZEN_AFTER. True
         if it restarted it. Only called with Roblox in front, and the worker
@@ -10957,6 +11464,8 @@ class GlassMacro(ctk.CTk):
             return False
         if now - self._frame_since < FROZEN_AFTER or not self.sw_reconnect.get():
             return False
+        if self._kick_check(log):
+            return True                         # a message, not a freeze
         if not self._reopen_allowed(lambda: log(
                 "Roblox keeps freezing - not restarting it again this hour")):
             return False
@@ -11004,6 +11513,8 @@ class GlassMacro(ctk.CTk):
         lost = not clock and now - st["clock_at"] >= STUCK_NO_CLOCK
         if not (frozen or lost):
             return False
+        if self._kick_check(log):
+            return True
         if not self._reopen_allowed(lambda: log(
                 "stuck again - not restarting Roblox again this hour")):
             return False
@@ -11128,7 +11639,7 @@ class GlassMacro(ctk.CTk):
             if gone():
                 return False
             self._make_fullscreen(log)
-            if gone():
+            if gone() or self._kick_check(log):
                 return False
             if attempt > 1:
                 # the match clock showing = in a match (spectating, or the
@@ -11484,6 +11995,10 @@ class GlassMacro(ctk.CTk):
                 time.sleep(FULLSCREEN_SETTLE)    # menus re-lay out at the new size
                 continue
 
+            # kicked or banned: the run ends here, whatever else is going on
+            if self._kick_check(wlog, NOTICE_EVERY):
+                break
+
             if self._frozen_check(wlog):
                 picked_at = 0.0
                 fails = 0
@@ -11529,6 +12044,16 @@ class GlassMacro(ctk.CTk):
             if not quiet and self.sw_reconnect.get():
                 rc = find_reconnect()
                 if rc:
+                    # 1.3.2: read what it says BEFORE pressing anything
+                    said = self._read_dialog(wlog)
+                    if said == "ended":
+                        break
+                    if said == "gone":
+                        continue
+                    if not self._reconnect_allowed(wlog):
+                        self._frame = None      # waiting isn't frozen
+                        time.sleep(5.0)
+                        continue
                     shot = (save_event_shot("dialog", rc)
                             if self.sw_shots.get() else None)
                     self._ui(lambda r=rc, f=shot: self.log(
@@ -11542,7 +12067,19 @@ class GlassMacro(ctk.CTk):
                     # dialogs apart, see whether the click helped - if a dialog
                     # is still up, the click was never going to work.
                     time.sleep(6.0)
-                    if find_reconnect():
+                    said = (self._read_dialog(wlog) if find_reconnect()
+                            else "gone")
+                    if said == "ended":
+                        break
+                    if said == "lost":
+                        # shares the hour's restarts with closed and frozen
+                        # (before 1.3.2 this one had no limit at all)
+                        if not self._reopen_allowed(lambda: wlog(
+                                "Roblox keeps disconnecting - not restarting "
+                                "it again this hour")):
+                            self._frame = None
+                            time.sleep(5.0)
+                            continue
                         shot = (save_event_shot("stuck")
                                 if self.sw_shots.get() else None)
                         self._ui(lambda f=shot: self.log(

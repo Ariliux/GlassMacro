@@ -245,6 +245,7 @@ G.click_here = lambda *a, **k: CLICKS.append("fire")
 G.focused = lambda: True
 G.at_hub = lambda: False
 G.find_reconnect = lambda: None
+G.read_notice = lambda *a, **k: None     # (test_ban_safety.py checks this)
 REAL_JOIN = G.find_join_button
 G.find_join_button = lambda: None
 G.bring_roblox_front = lambda: False

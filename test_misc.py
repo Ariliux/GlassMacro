@@ -172,9 +172,10 @@ check("misc" in app._pages and app.PAGE_INFO["misc"][0] == "Misc",
 check(list(app.PAGE_INFO)[9] == "misc" and app.bind("<Control-Key-0>"),
       "Misc is the 10th page - Ctrl+0")
 ch = app.settings["chat"]
-check(ch == {"on": True, "start": "", "rejoin": "glass wrap so hard :sob"}
-      and app.sw_chat.get() == 1,
-      "chat is ON when downloaded: nothing at the start, glass wrap on rejoin")
+check(ch == {"on": False, "start": "", "rejoin": "glass wrap so hard :sob",
+             "opt_in": True}
+      and app.sw_chat.get() == 0,
+      "chat is OFF when downloaded (1.3.2)")
 check(app.e_chat["start"].get() == ""
       and app.e_chat["rejoin"].get() == "glass wrap so hard :sob",
       "the boxes show the messages")
@@ -183,12 +184,13 @@ check(app.e_chat["start"].get() == ""
 app.settings["chat"] = {"on": True, "start": "macro is yes",
                         "rejoin": "glass so hard :sob"}
 app._settings_defaults()
-check(app.settings["chat"] == {"on": True, "start": "",
+check(app.settings["chat"] == {"on": False, "start": "", "opt_in": True,
                                "rejoin": "glass wrap so hard :sob"},
-      "the old untouched messages (macro is yes) move to the new ones")
+      "the old untouched messages (macro is yes) move to the new ones, off")
 app.settings["chat"] = {"on": False, "start": "hi", "rejoin": "gg"}
 app._settings_defaults()
-check(app.settings["chat"] == {"on": False, "start": "hi", "rejoin": "gg"},
+check(app.settings["chat"] == {"on": False, "start": "hi", "rejoin": "gg",
+                               "opt_in": True},
       "messages the player typed are kept")
 app.settings["chat"] = dict(ch)
 check(app._theme_name == "Glass" and not app.restart_bar.winfo_manager(),

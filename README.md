@@ -5,7 +5,7 @@
 <h1 align="center">GlassMacro</h1>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="https://img.shields.io/badge/release-v1.3.1-blue" alt="release"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/release-v1.3.2-blue" alt="release"></a>
   <a href="../../releases"><img src="https://img.shields.io/github/downloads/Ariliux/GlassMacro/total?label=downloads&color=blue" alt="downloads"></a>
   <a href="https://discord.gg/BPVF43sKrW"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2FBPVF43sKrW%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&suffix=%20members&label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Discord"></a>
 </p>
@@ -43,7 +43,10 @@ It got me the wrap, and I left it running for 10+ hours straight with no issues 
 - **Gets back into games on its own:**
   - Sitting in the hub? It walks the menu into Free For All.
   - Stuck spectating? It presses Join.
-  - Disconnected? It hits Reconnect, and if that doesn't work it restarts Roblox and rejoins.
+  - Lost connection? It hits Reconnect, and if that doesn't work it restarts Roblox and
+    rejoins. At most 6 reconnects and 3 restarts an hour.
+- **Stops if you're kicked or banned.** It reads Roblox's message first. If it isn't clearly
+  a lost connection, the run ends and it won't rejoin.
 - **Keeps Roblox fullscreen.** If Roblox ends up in a window, it presses F11 for you.
 - **Opens Rivals for you.** Press Start with Roblox closed and it opens Rivals and joins Free For All.
 - **Recovers by itself.** If Roblox closes, crashes or gets stuck mid-run, it reopens Rivals
@@ -64,12 +67,13 @@ It got me the wrap, and I left it running for 10+ hours straight with no issues 
 - If you change your scaling or your screen later, the AI reads the weapon picker again by
   itself. (Set it up by hand? Redo it once. The app reminds you.)
 - Roblox Rivals, obviously.. Roblox in **English** works best, because the AI reads the
-  words on the weapon picker. It also knows "Random" and "Grenade Launcher" in Spanish,
-  Portuguese, French, German, Italian, Turkish, Indonesian, Polish, Vietnamese, Dutch,
-  Russian, Japanese, Korean, Chinese, Thai and Arabic, but those haven't been tested on a
-  real screen yet. (Russian and the languages after it need Windows' text reader for that
-  language, which comes with the language.) If it can't read yours, it tells you, and you
-  do the 30-second setup by hand.
+  words on the screen. Since 1.3.2 it also knows every word it reads (Random, Grenade
+  Launcher, Play, Free For All, Teleporting, Join this game) in **38 other languages**: every
+  language Roblox has, except Hindi, Bengali, Georgian, Burmese, Khmer and Sinhala, which
+  Windows can't read (it goes by the pictures there). Only English has been tested on a
+  real screen. (Languages not written in Latin letters, like Russian, Greek or Japanese,
+  need Windows' text reader for that language, which comes with the language.) If it
+  can't read yours, it tells you, and you do the 30-second setup by hand.
 
 ## Installing it
 
@@ -145,7 +149,7 @@ The other pages:
   fullscreen), change your **Hotkeys**, and open the data folder, which has the log and the
   pictures it saves.
 - **Misc**: themes, fonts, and chat messages it can say in Rivals when a run starts or
-  after it rejoins.
+  after it rejoins (off unless you turn them on).
 - **About**: the version, **Check for updates**, and every keyboard shortcut.
 
 ## Discord alerts
@@ -162,8 +166,8 @@ give it.
 You pick which alerts it sends:
 - a run starts or stops
 - every full hour of playtime
-- it stopped because of an error
-- it's stuck: Roblox keeps closing, or it can't get into a match
+- it stopped because of an error, a kick or a ban
+- it's stuck: Roblox keeps closing or disconnecting, or it can't get into a match
 - it's been paused for 10 minutes or more
 - recoveries (reopened, restarted or reconnected) and installed updates, both off at first
 
@@ -205,8 +209,10 @@ nothing you download ever should.
 
 ## Good to know
 
-- **Use it at your own risk.** Macros can go against Roblox's or the game's rules, and your
-  account is your responsibility.
+- **Is it bannable?** Rivals staff told me that macroing for the Glass Wrap isn't bannable.
+  They haven't checked GlassMacro itself though, and rules can change, so still use it at
+  your own risk.
+- **Only download it from this GitHub page.** Copies from anywhere else could be malware.
 - **I'm not affiliated with Roblox or Rivals, and I'm not partnered or collaborating with any
   other macro developers.** GlassMacro is a solo project, made by me.
 - **What it actually does on your PC:**
@@ -235,6 +241,7 @@ nothing you download ever should.
 | It picks the wrong weapon | On the **Weapons** page, press **Auto Setup**, then open the weapon picker in Rivals and press **F8**. Or press **Redo setup** to do it by hand. |
 | It doesn't get into Free For All from the hub | **Settings** → **Auto detect preset** checks your screen, Windows scaling and the way into FFA, and tells you what to fix. |
 | It typed something in chat | That's the message after a disconnect. Change it or turn it off on the **Misc** page. |
+| It stopped and says it won't rejoin | Roblox's message wasn't clearly a lost connection, so it may be a kick or a ban. The **Log** page has the message. |
 | It restarted Roblox by itself | It does that when Roblox froze, disconnected, or a match froze and never started, at most 3 times an hour. Turn off **Reconnect automatically** in **Settings** if you don't want it. |
 | An update didn't install | It opens the download page instead. Download `GlassMacro.exe` and put it where the old one was. Your setup and stats stay. |
 
