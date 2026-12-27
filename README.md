@@ -18,6 +18,11 @@
 </p>
 
 <p align="center">
+  🍎 <b>On a Mac?</b> The Mac version is in beta and needs testers.<br>
+  Join the <a href="https://discord.gg/BPVF43sKrW">Discord</a> and grab the <b>macOS Tester</b> role.
+</p>
+
+<p align="center">
   <img src="docs/screenshot.png" width="760" alt="GlassMacro's home screen during a run: playtime, loadouts, rejoins and recent activity">
 </p>
 
