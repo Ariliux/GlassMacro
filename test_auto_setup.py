@@ -368,6 +368,10 @@ check(G.is_random_label("Random", 105) and G.is_random_label("Random", 80)
       and not G.is_random_label("random", 52)
       and not G.is_random_label("Ready", 105),
       "the Random tile's name is ~105px wide; a chat 'random' (~50px) isn't it")
+if not os.path.isdir(SHOTS):
+    app.destroy()
+    print("skip  the rest needs test_screens/ (local only)")
+    sys.exit(1 if fails else 0)
 hub = cv2.imread(os.path.join(HERE, "test_screens", "hub_20260928_182047374.png"))
 hub_g = G._virt(cv2.cvtColor(hub, cv2.COLOR_BGR2GRAY))
 chat = [("lol", 20, 300, 22, 14, (170, 3)), ("random", 46, 300, 52, 14, (170, 3))]

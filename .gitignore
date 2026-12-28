@@ -5,6 +5,7 @@ dist/
 dist_folder/
 __pycache__/
 *.spec
+!windows/GlassMacro.spec
 
 # local-only working files
 *.bak*

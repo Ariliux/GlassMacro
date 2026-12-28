@@ -212,8 +212,9 @@ def fake_ocr(big, eng=None):
     return [(t, 1000, 600, 380, 50, 0)]
 
 
-real_ocr = G.ocr_words
+real_ocr, real_engine = G.ocr_words, G.ocr_engine
 G.ocr_words = fake_ocr
+G.ocr_engine = lambda: "ENGINE"         # the readers here are pretend ones
 G.ocr_engines_more = lambda: []
 check(G.read_held(shot, 1.0)[0] == "other",
       "(before: English alone took the Russian launcher for another weapon)")
@@ -255,6 +256,7 @@ G.ocr_words = fake_ocr_ar
 got = G.read_held(shot, 1.0)
 check(got[0] == "launcher", f"Arabic in your hands, read right to left ({got[0]})")
 G.ocr_words, G.ocr_engines_more = real_ocr, real_more
+G.ocr_engine = real_engine
 
 # ---- quick enough on a busy screen -------------------------------------
 busy = []

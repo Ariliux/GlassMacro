@@ -1,0 +1,10 @@
+# The exact versions of everything requirements.txt pulls in, so every build
+# uses the same parts. Used with: pip install -r requirements.txt -c windows/constraints.txt
+altgraph==0.17.5
+darkdetect==0.8.0
+packaging==26.3
+pefile==2024.8.26
+pyinstaller-hooks-contrib==2026.8
+pywin32-ctypes==0.2.3
+setuptools==84.0.0
+typing_extensions==4.16.0

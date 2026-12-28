@@ -128,6 +128,9 @@ for c in (267, 268, 273, 278, 282, 287, 291, 299, 300, 600):
 if not G.ai_available():
     print("SKIP  no text recognition on this PC")
     sys.exit(1 if fails else 0)
+if not os.path.isdir(SCREENS):
+    print("SKIP  the rest needs test_screens/ (local only)")
+    sys.exit(1 if fails else 0)
 for name, f in REAL.items():
     got = G.read_notice(load(f))
     check(got is not None and got[0] == "lost", f"real {name}: may rejoin ({got})")

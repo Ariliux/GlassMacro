@@ -304,6 +304,7 @@ app._toast = lambda text, kind="info", action=None, pic=None, ms=None:     TOAST
 log_now = lambda: open(G.LOG_PATH, encoding="utf-8").read()
 G.screen_size = lambda: (1920, 1080)
 G.display_scaling = lambda: 100
+G.ai_available = lambda: True           # a PC with text recognition
 app.cal = None
 app.settings.pop("screen_seen", None)
 before = log_now().count("screen detected:")

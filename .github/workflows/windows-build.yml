@@ -1,0 +1,73 @@
+# Builds GlassMacro.exe on GitHub's Windows PC. Only runs when started by hand
+# (Actions -> Windows build -> Run workflow). It makes no release.
+name: Windows build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      GLASSMACRO_NO_SEND: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14.3"
+      - name: Install the parts
+        run: python -m pip install -r requirements.txt -c windows/constraints.txt
+      - name: Run every test
+        shell: pwsh
+        run: |
+          $bad = @()
+          foreach ($t in Get-ChildItem test_*.py) {
+            Write-Host "::group::$($t.Name)"
+            python $t.FullName
+            $code = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            Write-Host "$($t.Name): $(if ($code) { "FAILED ($code)" } else { 'ok' })"
+            if ($code) { $bad += $t.Name }
+          }
+          if ($bad) { Write-Host "::error::failed: $($bad -join ', ')"; exit 1 }
+
+  build:
+    runs-on: windows-2022              # has Visual Studio 2022, for the step below
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14.3"
+
+      # PyInstaller's starter (the small program inside every exe it makes) is
+      # built here from its source instead of using the ready-made one.
+      - name: Install the parts
+        env:
+          PYINSTALLER_COMPILE_BOOTLOADER: "1"
+        run: python -m pip install --no-binary pyinstaller -r requirements.txt -c windows/constraints.txt
+
+      - name: Build GlassMacro.exe
+        run: python -m PyInstaller --noconfirm --clean windows/GlassMacro.spec
+
+      - name: Check it (version, and that it opens)
+        run: python windows/check_exe.py dist/GlassMacro.exe
+
+      - name: Its fingerprint
+        shell: pwsh
+        run: (Get-FileHash dist/GlassMacro.exe -Algorithm SHA256).Hash.ToLower() + "  GlassMacro.exe" | Tee-Object dist/sha256.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: GlassMacro-windows
+          path: |
+            dist/GlassMacro.exe
+            dist/sha256.txt
+          if-no-files-found: error
