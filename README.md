@@ -202,11 +202,22 @@ way around it is turning Smart App Control off, which makes your PC less protect
 totally your call, and it's fine to skip GlassMacro instead. (Smart App Control can't make
 an exception for just one app, so it's all or nothing.)
 
-And no, GlassMacro isn't malware, ransomware or anything like that. The whole code is right
-here in this repo for anyone to read, and it already has 150+ downloads with no issues!
+**Microsoft Defender deletes GlassMacro 1.3.2.** Since December 26, 2026, Defender detects it
+as `Trojan:Python/Multiverze!rfn`, and some other antivirus apps flag it too. I sent it to
+Microsoft and they kept the detection. I think they got it wrong, so I sent them an appeal.
+I'll update this when they answer.
 
-**Your antivirus quarantines it**: don't restore it. Open an [issue](../../issues) with
-the exact detection name and I'll get it reported as a false positive.
+GlassMacro takes pictures of your screen, uses hotkeys, and can send Discord alerts. Malware
+does things like that too, so that's probably why it gets flagged. It doesn't read your
+passwords or browser data, and your pictures stay on your PC.
+
+You don't have to just trust me. The whole code is in this repo, so you can read it or
+[build it yourself](#building-it-yourself). And if you'd rather wait until Microsoft answers,
+that's totally fine.
+
+**If your antivirus removes it**: don't restore it, and don't turn your antivirus off. If it
+shows a different name than the one above, open an [issue](../../issues) and tell me the
+exact name.
 
 **Please never** turn off Defender or real-time protection, or add exclusions for whole
 folders like Downloads, just to get a program running. GlassMacro doesn't need that, and
