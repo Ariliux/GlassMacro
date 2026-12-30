@@ -1,0 +1,190 @@
+"""The Mac version's own parts, checked on any PC (no Mac needed).
+
+    python mac/test_mac.py
+
+A pretend Mac (GLASSMAC_SIM=1): no window is shown, nothing is pressed.
+"""
+import io
+import os
+import sys
+import tempfile
+import time
+import types
+import zipfile
+
+os.environ["GLASSMAC_SIM"] = "1"
+os.environ["GLASSMACRO_NO_SEND"] = "1"
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.dirname(HERE)]
+import glassmacro_mac as M                                   # noqa: E402
+fails = 0
+
+
+def check(ok, what, more=""):
+    global fails
+    fails += not ok
+    print(("PASS  " if ok else "FAIL  ") + what + ("" if ok else f"   {more!r}"), flush=True)
+
+
+M.install()
+import glassmacro as gm                                      # noqa: E402
+M.patch(gm)
+
+# --- the start: a real tester gets asked, GitHub's Mac doesn't
+check(isinstance(M.QUIET, bool), "QUIET is still a yes/no after loading", M.QUIET)
+seen = []
+M.permission_guide_real, M.permission_guide = M.permission_guide, lambda m, w: seen.append(("guide", m, w))
+M.input_check_real, M.input_check = M.input_check, lambda g: seen.append(("input",))
+M.B.permissions = lambda: {"screen_recording": True, "accessibility": False, "input_monitoring": False}
+M.B.ask_permissions = lambda: seen.append(("ask",))
+M.self_check(gm)
+check(not seen, "quiet run: asks nothing", seen)
+M.QUIET = False
+M.self_check(gm)
+check(("ask",) in seen and ("guide", ["accessibility", "input_monitoring"], "Terminal") in seen
+      and ("input",) in seen, "a tester's Mac: asks for what's missing, then tries keys and mouse", seen)
+seen.clear()
+M.permission_guide = lambda m, w: True
+check(M.self_check(gm) == "again" and ("input",) not in seen, "it's opening again: this one stops there", seen)
+M.B.permissions = lambda: {"screen_recording": True, "accessibility": True, "input_monitoring": True}
+seen.clear()
+M.self_check(gm)
+check(seen == [("input",)], "everything allowed: no questions", seen)
+M.QUIET = True
+
+# --- the permission steps
+opened, asked, answers = [], [], []
+M.subprocess = types.SimpleNamespace(Popen=lambda c, **k: opened.append(c), run=M.subprocess.run)
+M.ask = lambda text, buttons: (asked.append((text, buttons)), answers.pop(0))[1]
+answers[:] = ["Next", "Next", "Done, open GlassMacro again"]
+M.FROZEN, sys_exe, sys.executable = True, sys.executable, "/Applications/GlassMacro.app/Contents/MacOS/GlassMacro"
+ok = M.permission_guide_real(["screen_recording", "accessibility", "input_monitoring"], "GlassMacro")
+check(ok is True and len(asked) == 3 and "Step 2 of 3" in asked[1][0] and "Accessibility" in asked[1][0]
+      and [c[1].rsplit("?")[1] for c in opened[:3]] == ["Privacy_ScreenCapture", "Privacy_Accessibility",
+                                                        "Privacy_ListenEvent"], "three steps, each opens its page", asked)
+check(opened[3][-1].replace("\\", "/").endswith("/Applications/GlassMacro.app"), "then it opens GlassMacro again",
+      opened[3:])
+answers[:] = ["Not now"]
+check(M.permission_guide_real(["accessibility"], "GlassMacro") is False, "Not now: carries on without")
+M.FROZEN, sys.executable = False, sys_exe
+
+# --- Mac words
+T = M.mac_text
+for old, new in (
+        ("Windows is at 200%, too much for this screen. Lower it in Settings › System › Display › Scale - this clears "
+         "by itself.", "More Space in System Settings › Displays"),
+        ("Roblox was in a window · pressed F11.", "made it full screen"),
+        ("Press F11 in Roblox · clicks can miss in a window.", "Press the green button on Roblox's window ·"),
+        ("Copied your info and log · paste them into the bug report with Ctrl+V", "Cmd+V"),
+        ("Taught on this PC", "this Mac"), ("Update checks are off.", "Discord"),
+        ("Reads your screen size, its shape and Windows scaling and applies them", "display scaling")):
+    got = T(old)
+    check(new in got and "Windows" not in got and "Ctrl" not in got, f"words: {got[:70]}", got)
+check(T("Home") == "Home" and T("Launch windows") == "Launch windows" and T(None) is None, "other words stay")
+
+# --- the whole app on the pretend Mac: no text says Windows
+app = gm.GlassMacro()
+app.withdraw()
+app.attributes("-alpha", 0.0)
+M.mac_window(app)
+for key in list(app._pages):
+    app._show_page(key, remember=False)
+    app.update()
+texts = []
+
+
+def walk(w):
+    for c in w.winfo_children():
+        try:
+            texts.append(str(c.cget("text")))
+        except Exception:
+            pass
+        walk(c)
+
+
+walk(app)
+odd = sorted({t for t in texts if any(x in t for x in ("Windows", "Ctrl+V", "F11", ".exe", "this PC", "your PC"))})
+check(len(texts) > 150 and not odd, f"{len(texts)} texts in the app, none for Windows only", odd)
+app._paint_upd(None)
+check("Discord" in app.lbl_upd.cget("text"), "About: says where new Mac versions come from", app.lbl_upd.cget("text"))
+url = []
+M.mlog_real, M.mlog = M.mlog, lambda m, once=None: url.append(m)
+app._report_bug()
+M.mlog = M.mlog_real
+check(any("Cmd%2BV" in u for u in url) and not any("Ctrl%2BV" in u for u in url), "bug report says Cmd+V", url)
+
+# --- the zip: no name, no webhook link
+home = os.path.expanduser("~")
+hook = "https://discord.com/api/webhooks/" + "1" * 18 + "/abc"
+with open(os.path.join(M.DATA, "log.txt"), "a", encoding="utf-8") as fh:
+    fh.write(f"saved {home}/x.png and /Users/{os.path.basename(home)}/y {hook}\n")
+with open(os.path.join(M.DATA, "settings.json"), "w", encoding="utf-8") as fh:
+    fh.write('{"webhook": "%s"}' % hook)
+z = zipfile.ZipFile(M.make_zip(gm))
+text = "".join(z.read(n).decode("utf-8", "replace") for n in z.namelist() if n.endswith((".txt", ".json")))
+check("log.txt" in z.namelist() and "settings.json" in z.namelist() and hook not in text
+      and "/Users/" + os.path.basename(home) not in text and home not in text,
+      "the tester's zip: no name and no webhook link in it")
+
+# --- the mouse, on a pretend Quartz that is slow to move the pointer
+posts, where = [], [100.0, 100.0]
+P = lambda x, y: types.SimpleNamespace(x=x, y=y)
+Q = types.SimpleNamespace(
+    kCGEventMouseMoved=5, kCGEventLeftMouseDragged=6, kCGEventRightMouseDragged=7, kCGMouseButtonLeft=0,
+    kCGMouseEventDeltaX=4, kCGMouseEventDeltaY=5, kCGHIDEventTap=0, kCGScrollEventUnitLine=1,
+    CGEventCreate=lambda x: None, CGEventGetLocation=lambda e: P(*where),
+    CGEventCreateMouseEvent=lambda src, kind, pos, b: {"kind": kind, "pos": pos},
+    CGEventSetIntegerValueField=lambda e, k, v: e.__setitem__(k, v),
+    CGEventCreateScrollWheelEvent=lambda s, u, n, v: {"wheel": v}, CGEventPost=lambda tap, e: posts.append(e))
+mac = object.__new__(M.MacBackend)
+mac.Q, mac._frac, mac._went, mac._buttons = Q, [0.0, 0.0], (0.0, 0.0, -9.0), set()
+mac.scale, mac.points = (lambda: 2.0), (lambda: (1440, 900))
+for _ in range(10):
+    mac.move_rel_pixels(20, 0)
+check(posts[-1]["pos"] == (200.0, 100.0) and sum(p[4] for p in posts) == 100,
+      "ten quick moves while the pointer lags: none is lost", posts[-1])
+time.sleep(0.02)
+posts.clear()
+mac.move_rel_pixels(1, 0)
+check(posts[0]["pos"] == (101.0, 100.0) and posts[0][4] == 1, "one Retina pixel moves a whole point", posts)
+posts.clear()
+mac.move_rel_pixels(-1, 0)
+check(posts[0]["pos"] == (100.0, 100.0) and posts[0][4] == -1, "...and straight back", posts)
+mac.wheel(-1)
+check(posts[-1] == {"wheel": -3}, "a wheel notch is 3 lines", posts[-1])
+
+# --- the pretend Rivals and its checker (what GitHub's Mac runs)
+import json                                                  # noqa: E402
+import subprocess                                            # noqa: E402
+import pretend_rivals as R                                   # noqa: E402
+
+
+def play(first, folder=tempfile.mkdtemp()):
+    """Three loadouts, clicking tile `first` in the first tab. The checker's answer."""
+    game, log = R.Game(1.0), [{"t": 0, "kind": "size", "w": 1280, "h": 720, "screen": [1920, 1080]},
+                              {"t": 1, "kind": "size", "w": 1920, "h": 1080, "screen": [1920, 1080]}]
+    for i in range(3):
+        game.tab, game.slots = 0, [None] * 4
+        log += [{"t": 10 * i, "kind": "key", "key": "space"}, {"t": 10 * i, "kind": "click", "hit": "game"},
+                {"t": 10 * i + 1, "kind": "picker"}]
+        for n in (first, 0, 0, 0):
+            x, y = R.at(n)
+            log.append({"t": 10 * i + 2, "kind": "click", "hit": game.press(x + 3, y - 2)})
+    path = os.path.join(folder, "p.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.writelines(json.dumps(e) + "\n" for e in log)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "check_play.py"), path], capture_output=True, text=True)
+    return r.returncode, r.stdout, game
+
+
+code, out, game = play(R.LAUNCHER)
+check(code == 0 and "ALL GOOD" in out and game.tab is None, "pretend Rivals: right picks pass its check", out)
+code, out, _ = play(3)
+check(code == 1 and "FAIL  Grenade Launcher first" in out, "...and wrong picks don't", out)
+game.tab = 0
+check(game.picture().size == (1920, 1080), "...and it draws its picker")
+
+app.destroy()
+print("ALL GOOD" if not fails else f"{fails} FAILED")
+sys.stdout.flush()
+os._exit(1 if fails else 0)

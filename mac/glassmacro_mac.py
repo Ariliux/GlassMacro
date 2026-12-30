@@ -27,6 +27,7 @@ import json
 import os
 import platform
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -41,15 +42,17 @@ IS_MAC = sys.platform == "darwin"
 SIM = os.environ.get("GLASSMAC_SIM") == "1"
 # GitHub's build Mac: open everything, close after this many seconds, never ask anything
 CLOSE_AFTER = float(os.environ.get("GLASSMAC_CLOSE_AFTER") or 0)
-QUIET = SIM or CLOSE_AFTER > 0 or os.environ.get("GLASSMAC_CHECK_ONLY") == "1"
+# ...or play mac/pretend_rivals.py for this many seconds first
+PLAY = float(os.environ.get("GLASSMAC_PLAY") or 0)
+QUIET = SIM or CLOSE_AFTER > 0 or PLAY > 0 or os.environ.get("GLASSMAC_CHECK_ONLY") == "1"
 FROZEN = bool(getattr(sys, "frozen", False))             # GlassMacro.app
-MAC_TEST_VER = "mac-beta-1"
+MAC_TEST_VER = "mac-beta-2"
 
 # ---- where everything goes (set before glassmacro reads LOCALAPPDATA) -------
-if IS_MAC:
-    os.environ["LOCALAPPDATA"] = os.path.expanduser("~/Library/Application Support")
-elif SIM:
+if SIM:
     os.environ["LOCALAPPDATA"] = tempfile.mkdtemp(prefix="glassmac-sim-")   # never the real data
+elif IS_MAC:
+    os.environ["LOCALAPPDATA"] = os.path.expanduser("~/Library/Application Support")
 DATA = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "GlassMacro")
 TEST_DIR = os.path.join(DATA, "mac-test")
 os.makedirs(TEST_DIR, exist_ok=True)
@@ -122,6 +125,7 @@ class MacBackend:
         import AppKit
         self.Q, self.AK = Quartz, AppKit
         self._frac = [0.0, 0.0]
+        self._went = (0.0, 0.0, -9.0)       # where the last move went, and when
         self._buttons = set()
         self._mods = set()
         self._grab_way = None
@@ -193,14 +197,19 @@ class MacBackend:
 
     def move_rel_pixels(self, dx, dy):
         Q, s = self.Q, self.scale()
+        # half a point (one Retina pixel) can go unnoticed: move a whole one
+        dx, dy = (((1 if d > 0 else -1) * s if 0 < abs(d) < s else d) for d in (dx, dy))
         self._frac[0] += dx / s
         self._frac[1] += dy / s
         mx, my = int(self._frac[0]), int(self._frac[1])
         self._frac[0] -= mx
         self._frac[1] -= my
         x, y = self.cursor_points()
+        if time.monotonic() - self._went[2] < 0.008:
+            x, y = self._went[:2]           # macOS hasn't moved it yet
         w, h = self.points()
         nx, ny = min(max(x + dx / s, 0), w - 1), min(max(y + dy / s, 0), h - 1)
+        self._went = (nx, ny, time.monotonic())
         ev = Q.CGEventCreateMouseEvent(None, self._mouse_type(), (nx, ny), Q.kCGMouseButtonLeft)
         Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventDeltaX, mx)
         Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventDeltaY, my)
@@ -223,8 +232,9 @@ class MacBackend:
         (self._buttons.add if down else self._buttons.discard)(which)
 
     def wheel(self, notches):
+        """One wheel notch is 3 lines, like on Windows."""
         Q = self.Q
-        ev = Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitLine, 1, int(notches))
+        ev = Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitLine, 1, int(notches) * 3)
         Q.CGEventPost(Q.kCGHIDEventTap, ev)
 
     # keyboard
@@ -902,8 +912,8 @@ KERNEL32 = {
     "GetTickCount": _tick_ms, "GetCurrentThreadId": lambda: threading.get_ident() & 0xFFFFFFFF,
     "SetThreadExecutionState": lambda f: 1, "CreateMutexW": lambda *a: 1,
 }
-QUIET = {"SetCurrentProcessExplicitAppUserModelID", "DwmSetWindowAttribute",
-         "SetProcessDpiAwareness", "SetProcessDpiAwarenessContext", "SetProcessDPIAware"}
+SILENT = {"SetCurrentProcessExplicitAppUserModelID", "DwmSetWindowAttribute",
+          "SetProcessDpiAwareness", "SetProcessDpiAwarenessContext", "SetProcessDPIAware"}
 IMPLS = {"user32": USER32, "kernel32": KERNEL32, "shcore": SHCORE}
 
 
@@ -916,7 +926,7 @@ class FakeDLL:
             raise AttributeError(attr)
         impl = IMPLS.get(self._name, {}).get(attr)
         if impl is None:
-            impl = (lambda *a: 0) if attr in QUIET else _missing(self._name, attr)
+            impl = (lambda *a: 0) if attr in SILENT else _missing(self._name, attr)
         fn = _Fn(self._name, attr, impl)
         setattr(self, attr, fn)
         return fn
@@ -1101,6 +1111,8 @@ MAC_SETTINGS = {"ms-settings:display": "x-apple.systempreferences:com.apple.pref
 
 def _startfile(path, *a, **k):
     path = str(path)
+    if path.startswith("http"):
+        path = path.replace("Ctrl%2BV", "Cmd%2BV")
     if path.startswith("ms-settings:"):                  # Windows Settings -> System Settings
         path = MAC_SETTINGS.get(path, "x-apple.systempreferences:")
     mlog(f"open: {path}")
@@ -1130,6 +1142,65 @@ class VisionEngine:
     def __init__(self, tag):
         self.tag = tag
         self.recognizer_language = types.SimpleNamespace(language_tag=tag)
+
+
+MAC_WORDS = [               # what the app says on Windows -> what fits a Mac
+    (r"Windows is at (\d+)%, too much for this screen\. Lower it in Settings › System › Display › Scale",
+     r"Everything on this screen is too big for Rivals. Pick More Space in System Settings › Displays"),
+    (r"Lower Windows scaling", "Pick More Space"),
+    (r"Too much Windows scaling", "Everything is too big for this screen"),
+    (r"lower it in Windows display settings", "pick More Space in System Settings › Displays"),
+    (r"Windows scaling is (\d+)%", r"Display scaling is \1%"),
+    (r"Windows scaling", "display scaling"),
+    (r"Waiting for Windows", "Waiting for macOS"),
+    (r"F11 is Roblox's fullscreen key - the macro presses it", "F11 is Show Desktop on a Mac"),
+    (r"pressing F11 for fullscreen", "making it full screen"),
+    (r"(?i)pressed F11", "made it full screen"),
+    (r"([Pp])ress F11 in Roblox( yourself)?", r"\1ress the green button on Roblox's window\2"),
+    (r"F11 again", "full screen again"),
+    (r"Ctrl\+V", "Cmd+V"),
+    (r"Update checks are off\.|Checks at start-up and every 12 hours\.|Couldn't reach GitHub · it'll try again later\."
+     r"|Turn on Check for updates first\.", "Beta: new Mac versions get posted in the Discord."),
+    (r"\b(this|your) PC\b", r"\1 Mac"),
+    (r"\bPC name\b", "Mac's name"),
+]
+
+
+def mac_text(text):
+    if not isinstance(text, str) or len(text) < 6:
+        return text
+    for a, b in MAC_WORDS:
+        text = re.sub(a, b, text)
+    return text
+
+
+def mac_words(gm):
+    """Every label and button says the Mac thing. The log keeps its own words:
+    the app reads them back, and bug reports stay the same everywhere."""
+    for cls in (gm.ctk.CTkLabel, gm.ctk.CTkButton, gm.ctk.CTkCheckBox, gm.ctk.CTkSwitch):
+        if getattr(cls, "_glassmac", False):
+            continue
+        real_init, real_cfg = cls.__init__, cls.configure
+
+        def init(self, *a, _real=real_init, **kw):
+            if "text" in kw:
+                kw["text"] = mac_text(kw["text"])
+            return _real(self, *a, **kw)
+
+        def configure(self, require_redraw=False, _real=real_cfg, **kw):
+            if "text" in kw:
+                kw["text"] = mac_text(kw["text"])
+            return _real(self, require_redraw=require_redraw, **kw)
+        cls.__init__, cls.configure, cls._glassmac = init, configure, True
+    import tkinter
+    real_text = tkinter.Canvas.create_text
+
+    def create_text(self, *a, **kw):
+        if "text" in kw:
+            kw["text"] = mac_text(kw["text"])
+        return real_text(self, *a, **kw)
+    if not getattr(tkinter.Canvas, "_glassmac", False):
+        tkinter.Canvas.create_text, tkinter.Canvas._glassmac = create_text, True
 
 
 MONO = {"Consolas": "Menlo", "Cascadia Mono": "Menlo", "Cascadia Code": "Menlo",
@@ -1357,6 +1428,7 @@ def patch(gm):
 
     def dialog(text, buttons):
         """A Mac pop-up from any thread; the button pressed, or None."""
+        text = mac_text(text)
         mlog(f"pop-up: {text[:300]!r} {buttons}")
         if SIM:
             return buttons[-1]
@@ -1396,6 +1468,7 @@ def patch(gm):
     gm.emoji_image = lambda ch, size: mac_emoji(ch, size) or real_emoji(ch, size)
     register_fonts()
     mac_fonts()
+    mac_words(gm)
 
     me = os.path.abspath(__file__)
     gm.restart_command = lambda pid: ([sys.executable, "--after", str(pid)] if FROZEN
@@ -1451,8 +1524,9 @@ def self_check(gm):
             B.ask_permissions()
             who = "GlassMacro" if FROZEN else "Terminal"
             mlog(f"ASKED for permissions ({', '.join(missing)}). Allow {who} in System Settings > "
-                 "Privacy & Security > Screen Recording, Accessibility and Input Monitoring, then start again.")
-            permission_guide(missing, who)
+                 "Privacy & Security > Screen Recording, Accessibility and Input Monitoring.")
+            if permission_guide(missing, who):
+                return "again"
         h = gm.roblox_hwnd()
         mlog(f"Roblox window: {h or 'not found'}; in front: {gm.focused()}; "
              f"full screen: {gm.roblox_fullscreen(h) if h else None}; running: {gm.roblox_running()}")
@@ -1475,7 +1549,7 @@ def self_check(gm):
     except Exception:
         mlog_exc("the start check")
     try:
-        if not QUIET:
+        if not QUIET or PLAY:
             input_check(gm)
     except Exception:
         mlog_exc("the input check")
@@ -1564,13 +1638,14 @@ def save_shot(rgb_array_or_img, tag):
 def watcher(stop):
     """A screenshot every minute and a status line, while the test runs."""
     n = 0
-    while not stop.wait(60):
+    while not stop.wait(8 if PLAY else 60):
         n += 1
         try:
             avg = _shots["secs"] / max(1, _shots["n"])
             mlog(f"minute {n}: sent so far {_sent}; screenshots {_shots['n']} "
                  f"(avg {avg:.2f}s); Roblox in front: {B.front_pid() == B.roblox_pid()}")
-            save_shot(B.grab_pixels(), f"min{n:02d}")
+            if B.front_pid() == B.roblox_pid():             # never a picture of anything else
+                save_shot(B.grab_pixels(), f"min{n:02d}")
         except Exception:
             mlog_exc("the minute check")
 
@@ -1581,25 +1656,34 @@ def make_zip(gm=None):
     desk = os.path.expanduser("~/Desktop")
     out = os.path.join(desk if os.path.isdir(desk) and IS_MAC and not SIM else TEST_DIR,
                        f"GlassMacro-Mac-test-{stamp}.zip")
-    mlog(f"zipping the test for sending: {out}")
+    mlog(f"zipping the test for sending: {os.path.basename(out)}")
+    home = os.path.expanduser("~")
+    who = os.path.basename(home)
+
+    def clean(text):
+        text = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/[^\"\s]+", "<webhook hidden>", text)
+        text = text.replace(home, "~")
+        return re.sub(r"(/Users/)" + re.escape(who) + r"\b", r"\1me", text) if who else text
+
+    def add(z, path, name):
+        if path.lower().endswith((".txt", ".json")):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                z.writestr(name, clean(fh.read()))
+        else:
+            z.write(path, name)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for path in glob.glob(os.path.join(TEST_DIR, "*")):
             if not path.endswith(".zip"):
-                z.write(path, os.path.join("mac-test", os.path.basename(path)))
+                add(z, path, "mac-test/" + os.path.basename(path))
         for name in ("log.txt", "log.old.txt", "log.1.txt"):
             p = os.path.join(DATA, name)
             if os.path.exists(p):
-                z.write(p, name)
+                add(z, p, name)
         for p in glob.glob(os.path.join(DATA, "*.png")):
             z.write(p, os.path.basename(p))
         for p in glob.glob(os.path.join(DATA, "*.json")):
             try:
-                with open(p, encoding="utf-8") as fh:
-                    text = fh.read()
-                import re
-                text = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/[^\"\s]+",
-                              "<webhook hidden>", text)
-                z.writestr(os.path.basename(p), text)
+                add(z, p, os.path.basename(p))
             except Exception:
                 pass
     return out
@@ -1639,20 +1723,35 @@ PRIVACY = {"screen_recording": ("Screen Recording", "Privacy_ScreenCapture"),
            "input_monitoring": ("Input Monitoring", "Privacy_ListenEvent")}
 
 
+def ask(text, buttons):
+    """A small Mac pop-up. The button pressed, or ""."""
+    got = subprocess.run(["osascript", "-e", "display dialog " + json.dumps(text, ensure_ascii=False)
+                          + ' with title "GlassMacro" buttons {' + ", ".join(json.dumps(b) for b in buttons)
+                          + "} default button " + json.dumps(buttons[-1])], capture_output=True, text=True).stdout
+    return got.strip().partition(":")[2].split(",")[0]
+
+
 def permission_guide(missing, who):
-    """One clear pop-up: which switches to turn on, and a button straight to them."""
-    names = [PRIVACY[k][0] for k in missing if k in PRIVACY]
-    if not names or SIM:
-        return
-    text = (f"GlassMacro needs {', '.join(names)}.\n\nIn the window that opens, turn on {who} "
-            f"under each of those, then quit GlassMacro and open it again.")
-    got = subprocess.run(["osascript", "-e",
-                          f'display dialog "{text}" with title "GlassMacro" '
-                          'buttons {"Later", "Open Settings"} default button "Open Settings"'],
-                         capture_output=True, text=True).stdout
-    if "Open Settings" in got:
-        pane = PRIVACY[[k for k in missing if k in PRIVACY][0]][1]
+    """The switches to turn on, one at a time, then GlassMacro opens again.
+    True: it's opening again, so this one has to close."""
+    todo = [PRIVACY[k] for k in missing if k in PRIVACY]
+    for i, (name, pane) in enumerate(todo):
         subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?" + pane])
+        last = i == len(todo) - 1
+        got = ask(f"Step {i + 1} of {len(todo)}: turn on {who} under {name}.\n\n"
+                  f"Not in the list? Press + and pick {who}. If macOS asks to quit it, choose Later.",
+                  ["Not now", "Done, open GlassMacro again" if last else "Next"])
+        mlog(f"permission step {i + 1}/{len(todo)} ({name}): {got or 'closed'}")
+        if not got or got == "Not now":
+            return False
+    if todo and FROZEN:
+        app = sys.executable.split("/Contents/")[0]
+        subprocess.Popen(["/bin/sh", "-c", 'sleep 1.5; open -n "$0"', app], start_new_session=True)
+        return True
+    if todo:
+        ask("Now quit Terminal (Cmd + Q), open it again and start GlassMacro the same way.", ["OK"])
+        return True
+    return False
 
 
 def mac_name():
@@ -1722,7 +1821,9 @@ def main():
         mlog_exc("loading GlassMacro")
         return finish(None)
     patch(gm)
-    self_check(gm)
+    if self_check(gm) == "again":
+        mlog("closing: GlassMacro opens again with its permissions")
+        return
     if os.environ.get("GLASSMAC_CHECK_ONLY") == "1":
         return finish(gm)
     stop = threading.Event()
@@ -1737,7 +1838,11 @@ def main():
             app.withdraw()
             app.attributes("-alpha", 0.0)
         close = CLOSE_AFTER or float(os.environ.get("GLASSMAC_SIM_CLOSE") or 0)
-        if CLOSE_AFTER and not SIM:                   # GitHub's Mac: a picture of every page
+        if PLAY:                                      # GitHub's Mac: a run in the pretend Rivals
+            app.after(4000, app.toggle_run)
+            app.after(int(4000 + PLAY * 1000), app.toggle_run)
+            close = PLAY + 9
+        elif CLOSE_AFTER and not SIM:                 # GitHub's Mac: a picture of every page
             close = max(close, page_tour(app) + 2)
         if close:
             app.after(int(close * 1000), app.destroy)

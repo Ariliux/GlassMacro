@@ -12,21 +12,25 @@ For Macs with an Apple chip (M1 or newer).
    "Open Anyway" next to GlassMacro > Open Anyway.
 
 3. ALLOW IT (once)
-   In System Settings > Privacy & Security, turn on GLASSMACRO in:
+   GlassMacro opens the right pages for you, one at a time. Turn on
+   GLASSMACRO in each:
      - Screen & System Audio Recording  (so it can see the game)
      - Accessibility                    (so it can press keys and click)
      - Input Monitoring                 (so F1 / F2 work)
-   Then quit GlassMacro (Cmd + Q) and open it again.
+   After the last one, press "Done, open GlassMacro again".
 
 4. TEST (about 10 minutes)
    - Have Roblox > Rivals open BEFORE you open GlassMacro: it first does a
      15-second check (your character walks and jumps, the camera turns).
-   - Do the AI setup, then Start. On a MacBook hold fn:
+   - Press Start. There's nothing to set up: it reads the weapon picker by
+     itself the first time it opens. On a MacBook hold fn:
      fn + F1 = Start, fn + F2 = Stop.
-   - Full screen: Roblox's green window button.
+   - It makes Roblox full screen by itself. If it doesn't, press the green
+     button on Roblox's window.
 
 5. SEND THE LOGS
    Quit GlassMacro. A file GlassMacro-Mac-test-(date).zip appears on your
    Desktop: send it on Discord.
-   It has GlassMacro's logs and a screenshot of your screen once a minute
-   while testing - close anything private. No passwords or webhook links.
+   It has GlassMacro's logs, one picture of your screen from when it opened,
+   and pictures of Roblox while testing (one a minute). Close anything private
+   before you open GlassMacro. No passwords, webhook links or Mac user name.

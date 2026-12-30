@@ -56,6 +56,26 @@ jobs:
           cat "$APPDATA_GM/mac-test/mac-test-log.txt" | tee -a "$LOG"
           mkdir -p pages && cp "$APPDATA_GM"/mac-test/shot-*page-*.jpg pages/ 2>/dev/null || echo "no page pictures"
 
+      - name: The Mac parts, checked
+        run: venv/bin/python mac/test_mac.py
+
+      - name: The finished app plays a pretend Rivals
+        id: play
+        continue-on-error: true
+        run: |
+          venv/bin/pyinstaller --noconfirm --windowed --name RobloxPlayer \
+            --add-data "auto_random.png:." --add-data "mac/fonts:fonts" mac/pretend_rivals.py > /dev/null 2>&1
+          venv/bin/python mac/set_screen.py
+          rm -rf "$APPDATA_GM"
+          open -n dist/RobloxPlayer.app --args "$PWD/pretend.txt" 10
+          sleep 8
+          GLASSMAC_PLAY=110 perl -e 'alarm shift; exec @ARGV' 300 dist/GlassMacro.app/Contents/MacOS/GlassMacro || echo "exit $?"
+          pkill -f RobloxPlayer || true
+          mkdir -p play && cp "$APPDATA_GM"/mac-test/*.jpg "$APPDATA_GM"/mac-test/mac-test-log.txt "$APPDATA_GM"/log.txt pretend.txt play/ || true
+          echo "===== GlassMacro's log ====="; cat "$APPDATA_GM/log.txt"
+          echo "===== how it did ====="
+          venv/bin/python mac/check_play.py pretend.txt 3
+
       - name: Make GlassMacro.dmg
         run: |
           mkdir dmg
@@ -72,3 +92,8 @@ jobs:
             GlassMacro.dmg
             mac-test-log.txt
             pages/
+            play/
+
+      - name: Did it play right?
+        if: steps.play.outcome == 'failure'
+        run: echo "The pretend Rivals run failed, see that step" && exit 1
