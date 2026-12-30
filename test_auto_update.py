@@ -23,7 +23,7 @@ import tests_guard                                           # noqa: E402
 tests_guard.start()                     # never let a test window keep the keyboard
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import keyboard                                              # noqa: E402
+import fkeys as keyboard                                              # noqa: E402
 keyboard.add_hotkey = lambda *a, **k: None                   # never arm F8
 import glassmacro as G                                       # noqa: E402
 
@@ -84,12 +84,13 @@ info = G.release_info()
 check(info["exe"].endswith("/GlassMacro.exe") and info["exe_sha256"] == "cd" * 32
       and info["zip"].endswith(".zip") and info["sha256"] == "ab" * 32,
       "1.2.2: the release's exe AND zip are read, each with its own fingerprint")
-check([k for k, _u, _s in G.update_sources(info)] == ["exe", "zip"],
-      "1.2.2: the exe is tried first, the zip second")
-check([k for k, _u, _s in G.update_sources(dict(info, exe=None))] == ["zip"]
+check([k for k, _u, _s in G.update_sources(info)] == ["exe"],
+      "1.3.3: the one GlassMacro.exe is what it updates from, never a zip")
+check(G.update_sources(dict(info, exe=None)) == []
+      and G.update_sources(dict(info, exe_sha256=None)) == []
       and G.update_sources({"exe": None, "zip": None}) == []
       and G.update_sources(None) == [],
-      "1.2.2: no exe -> the zip; neither -> nothing (the release page instead)")
+      "1.3.3: no exe with its fingerprint -> nothing (the release page instead)")
 for tweak, why in (
         ({"browser_download_url": "https://evil.example/GlassMacro.exe"},
          "an exe hosted anywhere but this repo"),
@@ -106,8 +107,9 @@ exe_only = json.loads(json.dumps(both))
 exe_only["assets"] = exe_only["assets"][:1]
 fake_api(exe_only)
 info = G.release_info()
-check(info["exe"] and info["zip"] is None and len(G.update_sources(info)) == 1,
-      "1.2.2: a release with ONLY the exe still updates (the zip can go later)")
+check(info["exe"] and info["zip"] is None
+      and G.update_sources(info) == [("exe", info["exe"], "cd" * 32)],
+      "1.3.3: a release with ONLY GlassMacro.exe is all it needs")
 
 # ---- 1.3.1: the release notes come along, and one release can be read by tag
 noted = dict(good, body="**Big one.**\r\n\r\nDownload **`GlassMacro.exe`** below.\r\n\r\n"
@@ -281,6 +283,79 @@ check(flat_exe and "README.txt" in flat_list
       and sorted(os.listdir(app_dir)) == ["GlassMacro.exe", "_internal", "backup"],
       "a download with a README/LICENSE next to the app still installs (just the app)")
 
+# ---- 1.3.3: a small exe with "GlassMacro files" next to it -------------------
+F = G.FILES_DIR
+new_zip = os.path.join(WORK, "new133.zip")
+make_zip(new_zip, {"GlassMacro/GlassMacro.exe": b"EXE-133",
+                   f"GlassMacro/{F}/glassmacro.ico": b"icon",
+                   f"GlassMacro/{F}/sub/part.dll": b"part",
+                   "GlassMacro/_internal/read me.txt": b"for older versions",
+                   "GlassMacro/README.txt": b"how to use it"})
+new_stage = os.path.join(WORK, "stage133")
+new_src = os.path.dirname(G.stage_update(new_zip, new_stage))
+new_list = json.load(open(os.path.join(new_stage, "manifest.json")))
+
+
+def home(name, files):
+    """A folder with GlassMacro.exe and `files` in it, like someone's Downloads."""
+    d = os.path.join(WORK, name)
+    for rel, body in dict({"GlassMacro.exe": b"OLD"}, **files).items():
+        os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+        open(os.path.join(d, rel), "wb").write(body)
+    return d
+
+
+def tree(d):
+    return sorted(os.path.relpath(os.path.join(b, f), d).replace(os.sep, "/")
+                  for b, _d, fs in os.walk(d) for f in fs)
+
+
+APP133 = [f"{F}/glassmacro.ico", f"{F}/sub/part.dll", "GlassMacro.exe"]
+check(G.parts_folder(new_src) == F, "1.3.3: the zip is seen as the new folder build")
+d = home("dl133", {"song.mp3": b"x", "_internal/other.dll": b"another app"})
+check(G.swap_in_update(new_src, d, new_list)
+      and tree(d) == sorted(APP133 + ["song.mp3", "_internal/other.dll"])
+      and open(os.path.join(d, "GlassMacro.exe"), "rb").read() == b"EXE-133",
+      "1.3.3: over the one exe in Downloads - another app's _internal and the rest stay")
+d = home("was111", {"_internal/glassmacro.ico": b"icon", "_internal/old.dll": b"old"})
+check(G.swap_in_update(new_src, d, new_list) and tree(d) == APP133,
+      "1.3.3: over a 1.1 folder install - its own _internal goes away")
+d = home("was133", {f"{F}/glassmacro.ico": b"old", f"{F}/gone.dll": b"old"})
+check(G.swap_in_update(new_src, d, new_list) and tree(d) == APP133
+      and open(os.path.join(d, F, "glassmacro.ico"), "rb").read() == b"icon",
+      "1.3.3: over 1.3.3 itself (the next updates) - only the new parts are left")
+d = home("theirs", {f"{F}/my notes.txt": b"mine"})
+try:
+    G.swap_in_update(new_src, d, new_list)
+    check(False, "1.3.3: someone's own folder with that name is never touched")
+except RuntimeError:
+    check(tree(d) == [f"{F}/my notes.txt", "GlassMacro.exe"],
+          "1.3.3: someone's own folder with that name is never touched")
+for broken, what in ((os.path.join(F, "lost.dll"), "a part went missing"),):
+    d = home("half133", {f"{F}/glassmacro.ico": b"old", f"{F}/gone.dll": b"old"})
+    before = tree(d)
+    try:
+        G.swap_in_update(new_src, d, dict(new_list, **{broken: 5}))
+        check(False, f"1.3.3: {what} -> refused")
+    except RuntimeError:
+        check(tree(d) == before, f"1.3.3: {what} -> refused, the install is as it was")
+real_replace = os.replace
+os.replace = lambda *a: (_ for _ in ()).throw(PermissionError("held"))
+d = home("held133", {f"{F}/glassmacro.ico": b"old", "_internal/glassmacro.ico": b"older"})
+before = tree(d)
+try:
+    G.swap_in_update(new_src, d, new_list)
+    check(False, "1.3.3: the last step failing puts everything back")
+except PermissionError:
+    check(tree(d) == before, "1.3.3: the last step failing puts everything back")
+finally:
+    os.replace = real_replace
+d = home("busy133", {f"{F}/glassmacro.ico": b"old"})
+before = tree(d)
+with open(os.path.join(d, F, "glassmacro.ico"), "rb"):       # something runs from it
+    check(G.swap_in_update(new_src, d, new_list) is False and tree(d) == before,
+          "1.3.3: parts still in use -> nothing changes")
+
 # ---- one exe from 1.2.0: the update zip marks it (onefile.txt in _internal)
 one_zip = os.path.join(WORK, "one.zip")
 make_zip(one_zip, {"GlassMacro.exe": b"ONE-EXE", "_internal/onefile.txt": b"one file",
@@ -407,6 +482,40 @@ G.WarningPopup = FakePopup
 # tests never open a real dialog
 G.ask_to_update = lambda *a, **k: (
     FakePopup.asked.append(("An update is available", True)) or FakePopup.answer)
+class FakeWindow:
+    """Stands in for the "Updating..." box: never a real one from a test."""
+    answer, opens, cancel_at, made = "install", True, None, []
+
+    def __init__(self, version, on_shown=None):
+        self.version, self.pages, self.bar, self.choice = version, [], [], None
+        FakeWindow.made.append(self)
+
+    cancelled = property(lambda self: self.choice == "cancel")
+
+    def open(self, page="download"):
+        self.pages.append(page)
+        return FakeWindow.opens
+
+    def progress(self, percent, text):
+        self.bar.append((percent, text))
+        if FakeWindow.cancel_at is not None and percent >= FakeWindow.cancel_at:
+            self.choice = "cancel"
+
+    def ask_install(self):
+        self.pages.append("ready")
+        self.choice = self.choice or FakeWindow.answer
+        return self.choice
+
+    def close(self):
+        self.pages.append("closed")
+
+
+RealWindow, G.UpdateWindow = G.UpdateWindow, FakeWindow
+G.play_foreground_sound = lambda: None
+# a normal screen, whatever this PC has: a small one (like GitHub's) opens
+# its own warning pop-up, which isn't what these checks are about
+G.screen_size = lambda: (1920, 1080)
+G.display_scaling = lambda: 100
 app = G.GlassMacro()
 app.withdraw()
 app.update()
@@ -438,7 +547,10 @@ check(not threads and os.path.isdir(staging),
 launched, closed = [], []
 G.subprocess.Popen = lambda args, **k: launched.append(args)
 app._close = lambda: closed.append(True)
-info = {"version": "9.9.9", "page": G.RELEASES_URL, "zip": url, "sha256": sha}
+exe_url = "file:///" + dl_exe.replace("\\", "/")
+exe_sha = hashlib.sha256(NEW_ONE).hexdigest()
+info = {"version": "9.9.9", "page": G.RELEASES_URL, "zip": None, "sha256": None,
+        "exe": exe_url, "exe_sha256": exe_sha}
 
 app.running = True                                   # mid-run: never ask
 app._show_update("9.9.9", G.RELEASES_URL, info=info)
@@ -487,12 +599,11 @@ app._open_update()                                   # the header link asks agai
 drain(4)
 ok = (launched and launched[0][1] == "--finish-update"
       and launched[0][2] == app_dir and launched[0][4] == G.APP_VER
+      and launched[0][5] == "GlassMacro.exe"
       and os.path.isfile(launched[0][0]) and closed)
-check(ok, f"Yes downloads, unpacks, starts the hand-over and closes ({launched})")
+check(ok, f"Yes downloads, starts the hand-over and closes ({launched})")
 
 # 1.2.2: with an exe on the release, THAT is what gets downloaded and handed over
-exe_url = "file:///" + dl_exe.replace("\\", "/")
-exe_sha = hashlib.sha256(NEW_ONE).hexdigest()
 logged = []
 real_log = app.log
 app.log = lambda m: logged.append(str(m)) or real_log(m)
@@ -512,25 +623,103 @@ run_update({"version": "9.9.10", "page": G.RELEASES_URL, "zip": url, "sha256": s
 staged = launched[0][0] if launched else ""
 check(launched and launched[0][1] == "--finish-update" and closed
       and open(staged, "rb").read() == NEW_ONE
-      and G.is_onefile_build(os.path.dirname(staged))
-      and not os.path.exists(os.path.join(G.UPDATE_DIR, "GlassMacro-v9.9.10.exe")),
-      "1.2.2: Yes downloads the EXE (not the zip), stages it, hands over, tidies the download")
-run_update({"version": "9.9.11", "page": G.RELEASES_URL, "zip": url, "sha256": sha,
-            "exe": exe_url, "exe_sha256": "00" * 32})
-staged = launched[0][0] if launched else ""
-check(launched and closed and open(staged, "rb").read() == b"NEW-EXE"
-      and any("exe download didn't arrive" in m for m in logged),
-      "1.2.2: an exe download that fails its fingerprint falls back to the zip")
+      and not os.path.exists(os.path.join(G.UPDATE_DIR, "GlassMacro-v9.9.10.exe"))
+      and not os.path.exists(os.path.join(G.UPDATE_DIR, "GlassMacro-v9.9.10.zip")),
+      "1.3.3: Yes takes the exe (never the zip), hands over, tidies the download")
+
+# 1.3.3: people's GlassMacro.exe runs an unpacked copy. An update has to replace
+# THEIR file, by its own name, not the copy
+theirs = os.path.join(app_dir, "GlassMacro (1).exe")
+open(theirs, "wb").write(b"MZ-theirs")
+copy_dir = os.path.join(G.DATA_DIR, "app")
+os.makedirs(copy_dir, exist_ok=True)
+copy_exe = os.path.join(copy_dir, "GlassMacro.exe")
+open(copy_exe, "wb").write(b"MZ-copy")
+G.sys.executable = copy_exe
+check(G.own_exe() == copy_exe and not G.unpacked_copy(),
+      "1.3.3: started without --exe it goes by its own path")
+os.environ["GLASSMACRO_EXE"] = theirs
+check(G.own_exe() == theirs and G.unpacked_copy(),
+      "1.3.3: started by GlassMacro.exe it knows which file people have")
+run_update({"version": "9.9.11", "page": G.RELEASES_URL, "zip": None, "sha256": None,
+            "exe": exe_url, "exe_sha256": exe_sha})
+check(launched and launched[0][2] == app_dir and launched[0][5] == "GlassMacro (1).exe",
+      f"1.3.3: the update goes to their file, whatever its name is ({launched})")
+calls = []
+G._reopen = False
+G.restart_self(77, popen=lambda c, **k: calls.append(c))
+check(G._reopen and not calls,
+      "1.3.3: Restart now lets GlassMacro.exe open the app again")
+G._reopen = False
+os.environ["GLASSMACRO_EXE"] = os.path.join(app_dir, "gone.exe")
+check(G.own_exe() == copy_exe, "1.3.3: a path that isn't there is not used")
+del os.environ["GLASSMACRO_EXE"]
+G.sys.executable = os.path.join(app_dir, "GlassMacro.exe")
+os.remove(theirs)
+shutil.rmtree(copy_dir, ignore_errors=True)
 opened = []
 app._open_release_page = lambda: opened.append(True)
 run_update({"version": "9.9.12", "page": G.RELEASES_URL, "zip": url, "sha256": "00" * 32,
             "exe": exe_url, "exe_sha256": "00" * 32})
 check(not launched and not closed and opened,
-      "1.2.2: both downloads bad -> nothing installed, the release page opens instead")
+      "1.3.3: a bad download -> nothing installed, the release page opens instead")
 opened.clear()
 run_update({"version": "9.9.13", "page": G.RELEASES_URL, "zip": None, "sha256": None,
             "exe": None, "exe_sha256": None}, wait=0.5)
 check(not launched and opened, "1.2.2: a release with neither file -> the release page")
+# ---- 1.3.3: the "Updating..." box, then Install / Later ----
+good = {"version": "9.9.14", "page": G.RELEASES_URL, "zip": None, "sha256": None,
+        "exe": exe_url, "exe_sha256": exe_sha}
+opened.clear()
+FakeWindow.made.clear()
+run_update(dict(good))
+box = FakeWindow.made[-1]
+check(launched and closed and box.pages == ["download", "ready"]
+      and box.version == "9.9.14",
+      f"1.3.3: Yes shows the updating box, then asks to install ({box.pages})")
+check(box.bar[-1] == (100, "Getting it ready...") and any(
+      t.startswith("Downloading \u00b7 100%") for _p, t in box.bar),
+      f"1.3.3: the green bar follows the download ({box.bar[-2:]})")
+
+FakeWindow.answer = "later"
+run_update(dict(good))
+check(not launched and not closed and not opened and not app._updating
+      and app.lnk_update.cget("text").startswith("Install update 9.9.14"),
+      "1.3.3: Later installs nothing, and the link at the bottom left offers it")
+FakeWindow.answer = "install"
+FakeWindow.made.clear()
+app.running = True
+app._open_update()
+drain(0.5)
+check(not FakeWindow.made and not launched,
+      "1.3.3: that link never installs in the middle of a run")
+app.running = False
+app._was_running = False
+app._open_update()
+drain(1.5)
+check(launched and closed and FakeWindow.made[-1].pages == ["ready", "ready"]
+      and os.path.isfile(launched[0][0]),
+      "1.3.3: ...and once stopped it installs without downloading again")
+app._update_ready = None
+
+FakeWindow.cancel_at = 0
+run_update(dict(good))
+left = [n for n in os.listdir(G.UPDATE_DIR) if n.startswith("GlassMacro-v")]
+check(not launched and not closed and not opened and not left
+      and not os.path.isdir(os.path.join(G.UPDATE_DIR, "new"))
+      and not app._updating and app._state_title == "Ready",
+      f"1.3.3: Cancel stops it, leaves nothing behind and opens no page ({left})")
+FakeWindow.cancel_at = None
+
+run_update(dict(good, version="9.9.15", exe_sha256="00" * 32))
+check(not launched and opened and FakeWindow.made[-1].pages == ["download", "closed"],
+      "1.3.3: a failed update closes the box and opens the release page")
+opened.clear()
+FakeWindow.opens = False
+run_update(dict(good, version="9.9.16"))
+check(launched and closed, "1.3.3: no box on this Windows -> it updates like before")
+FakeWindow.opens = True
+app._updating = False
 # ---- 1.3.1: the update pop-up shows the notes; "what's new" after updating ----
 asked = []
 real_ask = G.ask_to_update
@@ -588,7 +777,7 @@ G.WHATS_NEW_WAIT = 0.6
 updated_start(popup_open=True)
 check(not shown, "1.3.1: while another pop-up stays up, what's new waits (then gives up)")
 G.WHATS_NEW_WAIT = 5.0
-updated_start(popup_open=True, wait=1.5,
+updated_start(popup_open=True, wait=3.5,
               during=lambda: setattr(app._popup, "open", False))
 check(len(shown) == 1, "...and shows right after the other pop-up (the screen check) closes")
 G.WHATS_NEW_WAIT = 60.0

@@ -1089,7 +1089,7 @@ def install():
         except Exception as exc:
             mlog(f"ctypes.wintypes didn't import ({exc!r}): using a stand-in")
             sys.modules["ctypes.wintypes"] = ctypes.wintypes = _fake_wintypes()
-    sys.modules["keyboard"] = FakeKeyboard()
+    sys.modules["keyboard"] = sys.modules["fkeys"] = FakeKeyboard()
     if not hasattr(os, "startfile") or SIM:
         os.startfile = _startfile
     from PIL import ImageGrab

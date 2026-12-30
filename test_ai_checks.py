@@ -29,7 +29,7 @@ import tests_guard                                           # noqa: E402
 tests_guard.start()                     # never let a test window keep the keyboard
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import keyboard                                              # noqa: E402
+import fkeys as keyboard                                              # noqa: E402
 keyboard.add_hotkey = lambda *a, **k: None                   # never arm a key
 keyboard.remove_hotkey = lambda *a, **k: None
 import cv2                                                   # noqa: E402
@@ -227,7 +227,7 @@ G.time = FakeTime()
 CLICKS, KEYS, LOOPS = [], [], {"n": 0, "limit": 400}
 
 
-def fake_click(x, y, settle=0.0, move_settle=None):
+def fake_click(x, y, settle=0.0, move_settle=None, **_k):
     CLICKS.append((int(x), int(y)))
     return True
 
@@ -393,7 +393,7 @@ n_rand = app.randoms()
 AFTER = {"img": None}
 
 
-def pick_then_play(x, y, settle=0.0, move_settle=None):
+def pick_then_play(x, y, settle=0.0, move_settle=None, **_k):
     CLICKS.append((int(x), int(y)))
     if len(CLICKS) >= 1 + n_rand:
         SCREEN["img"] = AFTER["img"]       # the picker closes: in game
@@ -452,7 +452,7 @@ real_find_random = G.find_random
 LINGER = {"left": 0, "img": None}
 
 
-def pick_then_linger(x, y, settle=0.0, move_settle=None):
+def pick_then_linger(x, y, settle=0.0, move_settle=None, **_k):
     CLICKS.append((int(x), int(y)))
     if len(CLICKS) >= 1 + n_rand:
         LINGER["left"] = 2                 # seen twice more, then gone
@@ -559,7 +559,7 @@ SEC = cv2.imread(os.path.join(TABS, "secondary.png"))
 WDK = cv2.imread(os.path.join(TABS, "weapons_docks.png"))
 
 
-def tab_click(x, y, settle=0.0, move_settle=None):
+def tab_click(x, y, settle=0.0, move_settle=None, **_k):
     CLICKS.append((int(x), int(y)))
     if off((x, y), (800, 340)) <= 20:
         SCREEN["img"] = WDK                # the slot shows the weapons tab

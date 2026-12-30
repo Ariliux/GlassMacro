@@ -36,13 +36,12 @@ from PIL import Image, ImageDraw, ImageFilter, ImageGrab, ImageTk
 import customtkinter as ctk
 import tkinter as tk
 import tkinter.font as tkfont
-import keyboard
+import fkeys as keyboard          # only looks at the keys GlassMacro uses
 
-APP_NAME, APP_VER = "GlassMacro", "1.3.2"
+APP_NAME, APP_VER = "GlassMacro", "1.3.3"
 
-# Calibration lives in AppData, never beside the exe: a PyInstaller onefile
-# build unpacks to a temp folder that is deleted on exit, so anything saved
-# next to the program is gone by the next launch.
+# Calibration lives in AppData, never beside the exe: an update replaces the
+# files there, and the exe can be moved or deleted.
 _LOCAL = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
 DATA_DIR = os.path.join(_LOCAL, "GlassMacro")
 # This was called Rivals AFK first. Carry an existing setup across once, so the
@@ -59,14 +58,33 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 
 def resource(name):
-    """A file shipped inside the exe. PyInstaller unpacks those to _MEIPASS."""
+    """A file shipped with the app: _MEIPASS is its FILES_DIR folder."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
 
 
+def own_exe():
+    """The GlassMacro.exe people have and open. From 1.3.3 that one unpacks the
+    app into LOCALAPPDATA\\GlassMacro\\app the first time, starts it with --exe
+    <itself>, and uses those files again after that (windows/GlassMacro.iss).
+    So sys.executable is only the unpacked copy: updates, pins and folders go
+    by this one."""
+    path = os.environ.get("GLASSMACRO_EXE", "")
+    if getattr(sys, "frozen", False) and path.lower().endswith(".exe") \
+            and os.path.isfile(path):
+        return os.path.abspath(path)
+    return os.path.abspath(sys.executable)
+
+
+def unpacked_copy():
+    """Is this the copy GlassMacro.exe unpacked and is waiting for?"""
+    return bool(getattr(sys, "frozen", False)) and (
+        own_exe().lower() != os.path.abspath(sys.executable).lower())
+
+
 # Run from source, Windows groups the window under python and shows its icon on
 # the taskbar, not ours. Not for the built exe: there the id comes from the exe
-# path, which is what lets a pinned shortcut group with the running window.
+# path, and pin_to_own_exe() makes a pin open the GlassMacro.exe people have.
 if not getattr(sys, "frozen", False):
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
@@ -256,6 +274,7 @@ REJOIN_CONFIRM = 10.0
 # again while already in the match (6 of 13 failed joins in a real log).
 JOIN_RECLICK_GAP = 4.0      # never click Join again sooner than this
 JOIN_PICKER_WAIT = 8.0      # after a Join click, wait at least this long
+JOIN_LOOK_EVERY = 1.5       # joining, nothing by colour: the AI reads the screen
 REJOIN_TRIES = 3
 
 # Everything below was worked out on a real setup and is shipped so nobody else
@@ -286,11 +305,17 @@ def default_ffa_path():
 GRAB = 110              # px captured around the cursor during calibration
 SETTLE = 0.45           # the menu animates in; clicking instantly misses
 BETWEEN_CLICKS = 0.55
-# Between the Random clicks only. Each one swaps the picker to the next slot's
-# tab, and the click after it has to land on the NEW tab. Was BETWEEN_CLICKS
-# (about 0.8 s a click with everything else); 1.3.0 tightened it on request.
-# If a Random ever lands on the old tab, put this back to 0.55.
-RANDOM_GAP = 0.30
+# 1.3.3: a pick watches the menu instead of waiting a fixed time after every
+# click. Standing still in the picker got players killed before their first
+# shot. On a real recording the next tab was on screen 1-3 frames after a click
+# and changed 21-53% of the weapon grid; without a click nothing changed more
+# than 10% of it (a tile lighting up under the mouse, icons still loading).
+# SETTLE and BETWEEN_CLICKS are now the MOST it waits, for a slow PC.
+PICK_CHANGED = 0.14         # this much of the grid is different: the click worked
+PICK_STILL = 0.05           # less than this: the menu has stopped moving
+PICK_LOOK_GAP = 0.03        # between two looks (a look itself takes ~25 ms)
+PICK_READY = 0.06           # the new tab just showed: let it finish drawing
+PICK_MOVE_SETTLE = 0.08     # a Random click; the launcher keeps MOVE_SETTLE
 # Only long enough to stop it fighting the menu while that animates. It used
 # to be 8s, which meant dying part way through choosing left the macro idle
 # for the rest of the countdown while the picker sat open waiting. Against
@@ -363,7 +388,7 @@ def _move_rel(dx, dy):
                                        dwExtraInfo=None))))
 
 
-def move_to(x, y, tries=60):
+def move_to(x, y, tries=60, fast=False):
     """Walk the cursor to x,y with RELATIVE moves, correcting as it goes.
 
     Roblox takes mouse input from Raw Input, the same as the keyboard. Absolute
@@ -379,6 +404,9 @@ def move_to(x, y, tries=60):
     x, y are in the 1080-tall picture (see VIRT_H); on a bigger or smaller
     screen they're scaled to real pixels here, with more steps for the
     longer way across.
+
+    fast (the weapon picker): each step covers 40% of what is left, so a long
+    way takes ~12 steps instead of ~30. Still corrected at every step.
     """
     s = screen_scale()
     if s != 1.0:
@@ -396,6 +424,8 @@ def move_to(x, y, tries=60):
         # where acceleration has no effect to apply.
         far = max(abs(dx), abs(dy))
         step = 40 if far > 120 else (12 if far > 30 else 3)
+        if fast:
+            step = max(step, min(160, int(far * 0.4)))
         sx = max(-step, min(step, dx))
         sy = max(-step, min(step, dy))
         _move_rel(sx, sy)
@@ -405,18 +435,25 @@ def move_to(x, y, tries=60):
     return abs(p.x - int(x)) <= 3 and abs(p.y - int(y)) <= 3
 
 
-def click(x, y, settle=0.05, move_settle=None):
+def click(x, y, settle=0.05, move_settle=None, fast=False, look=None):
     """Move there for real, then press. False if the cursor never arrived.
 
     move_settle overrides MOVE_SETTLE for a press where the cursor is already
     sitting on the spot (nothing moved, so there is nothing for Roblox to catch
-    up on; nudge_in_place still makes it look again)."""
-    if not move_to(x, y):
+    up on; nudge_in_place still makes it look again). look() runs once the
+    cursor is there, just before the press; its time is part of that wait."""
+    how = {"fast": True} if fast else {}
+    if not move_to(x, y, **how):
         # the real mouse got bumped on the way: one more go before giving up
         time.sleep(0.1)
-        if not move_to(x, y):
+        if not move_to(x, y, **how):
             return False
-    time.sleep(MOVE_SETTLE if move_settle is None else move_settle)
+    wait = MOVE_SETTLE if move_settle is None else move_settle
+    if look:
+        there = time.perf_counter()
+        look()
+        wait = max(0.0, wait - (time.perf_counter() - there))
+    time.sleep(wait)
     nudge_in_place()
     for flags in (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP):
         _send(INPUT(type=INPUT_MOUSE,
@@ -448,8 +485,64 @@ def nudge_in_place():
 MOUSEEVENTF_WHEEL = 0x0800
 
 
-def scroll_down_for(x, y, seconds, stop=None):
+# The scroll watches the list and ends once it can't go any further. On a real
+# recording the list was at the bottom after 1.1 s and the wheel kept turning
+# for 3 more. The middle of the screen changes by 27-60 while it scrolls and by
+# 0-0.4 once it stands still.
+SCROLL_MOVED = 3.0         # changed by more than this: it's moving
+SCROLL_STILL = 0.35        # this long without moving, wheel turning: the bottom
+SCROLL_BURST = 5           # wheel notches between two looks...
+SCROLL_GAP = 0.006         # ...this far apart
+MENU_CHANGED = 8.0         # a menu opened: this different from before the click
+MENU_STILL = 0.20          # ...and it stopped sliding in
+
+
+def list_picture():
+    """The middle of the screen, small and grey, to see if a menu moves. None
+    if the screen can't be read right now."""
+    try:
+        a = np.array(ImageGrab.grab().convert("L"))
+    except Exception:
+        return None
+    h, w = a.shape[:2]
+    return a[int(0.10 * h):int(0.92 * h):8,
+             int(0.27 * w):int(0.73 * w):8].astype(np.int16)
+
+
+def picture_change(a, b):
+    """How different two of those are (0 = the same), None if unknown."""
+    if a is None or b is None or a.shape != b.shape or not a.size:
+        return None
+    return float(np.abs(a - b).mean())
+
+
+def wait_menu_open(before, most, stop=None):
+    """After a click that opens a menu: wait until the screen has changed and
+    stands still again, at most this many seconds. before: list_picture()
+    from just before the click."""
+    end = time.time() + most
+    last, still = list_picture(), time.time()
+    while time.time() < end:
+        if stop is not None and stop():
+            return False
+        time.sleep(0.04)
+        now = list_picture()
+        moved = picture_change(now, last)
+        if moved is None or moved > SCROLL_MOVED:
+            still = time.time()
+        elif ((picture_change(now, before) or 0.0) > MENU_CHANGED
+                and time.time() - still >= MENU_STILL):
+            return True
+        last = now
+    return True
+
+
+def scroll_down_for(x, y, seconds, stop=None, watch=False):
     """Hold the wheel down at x,y for a while, to reach the bottom of a list.
+
+    watch: scroll faster and look at the list while doing it - "bottom" as
+    soon as it moved and then can't go any further. A list that is never seen
+    moving gets the whole time, like before.
 
     Counting notches meant the click position only worked if the list happened
     to land exactly where it was when the spot was taught. Scrolling to the END
@@ -462,6 +555,8 @@ def scroll_down_for(x, y, seconds, stop=None):
     move_to(x, y)
     time.sleep(0.15)
     end = time.time() + max(0.0, float(seconds))
+    last = list_picture() if watch else None
+    moved, still, notch = False, time.time(), 0
     while time.time() < end:
         if stop is not None and stop():
             return False
@@ -469,7 +564,18 @@ def scroll_down_for(x, y, seconds, stop=None):
                     u=_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=-120,
                                            dwFlags=MOUSEEVENTF_WHEEL, time=0,
                                            dwExtraInfo=None))))
-        time.sleep(0.05)
+        time.sleep(SCROLL_GAP if watch else 0.05)
+        notch += 1
+        if not watch or notch % SCROLL_BURST:
+            continue
+        now = list_picture()
+        change = picture_change(now, last)
+        if change is None or change > SCROLL_MOVED:
+            moved = moved or change is not None
+            still = time.time()
+        elif moved and time.time() - still >= SCROLL_STILL:
+            return "bottom"
+        last = now
     return True
 
 
@@ -2366,6 +2472,56 @@ def claim_single_instance():
     return True
 
 
+def pin_to_own_exe(hwnd, exe=None):
+    """Make "Pin to taskbar" open the GlassMacro.exe people have. Without this
+    Windows pins the unpacked copy, which is gone once GlassMacro closes.
+    True if Windows took it."""
+    exe = exe or own_exe()
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16),
+                    ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
+
+    class PropertyKey(ctypes.Structure):
+        _fields_ = [("fmtid", GUID), ("pid", ctypes.c_uint32)]
+
+    class PropVariant(ctypes.Structure):
+        _fields_ = [("vt", ctypes.c_uint16), ("pad", ctypes.c_uint16 * 3),
+                    ("text", ctypes.c_wchar_p), ("more", ctypes.c_void_p)]
+
+    def guid(text):
+        g = GUID()
+        ctypes.oledll.ole32.CLSIDFromString(text, ctypes.byref(g))
+        return g
+
+    try:
+        iid = guid("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")  # IPropertyStore
+        fmt = guid("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}")  # AppUserModel
+        store = ctypes.c_void_p()
+        get = ctypes.oledll.shell32.SHGetPropertyStoreForWindow
+        get.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p]
+        get(hwnd, ctypes.byref(iid), ctypes.byref(store))
+        table = ctypes.cast(store, ctypes.POINTER(
+            ctypes.POINTER(ctypes.c_void_p))).contents
+        set_value = ctypes.WINFUNCTYPE(
+            ctypes.HRESULT, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p)(table[6])
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(table[2])
+        try:
+            # 2 command, 3 icon, 4 name, and 5 the id last: it makes the
+            # other three count
+            for pid, text in ((2, f'"{exe}"'), (3, f"{exe},0"),
+                              (4, APP_NAME), (5, "GlassMacro.App")):
+                key = PropertyKey(fmt, pid)
+                value = PropVariant(31, text=text)              # VT_LPWSTR
+                set_value(store, ctypes.byref(key), ctypes.byref(value))
+        finally:
+            release(store)
+        return True
+    except Exception:
+        return False
+
+
 def relaunch_roblox(place_id, log=None):
     """Close Roblox and rejoin the place through the roblox:// handler.
 
@@ -2789,8 +2945,32 @@ def read_held(bgr, s=None):
     return ("other", other[0]) if other else (None, "")
 
 
+JOIN_READ_EVERY = 1.0      # reading the words takes a moment: not every look
+JOIN_SAME_SPOT = 60        # the words belong to a button this close
+_join_read = {"at": 0.0, "spot": None}
+
+
+def _join_words_at(cx, cy, img):
+    """Does the AI read "Join this game!" right above this green button?"""
+    now = time.time()
+    if not 0 <= now - _join_read["at"] < JOIN_READ_EVERY:
+        try:
+            after = read_after_ffa(np.ascontiguousarray(img))
+        except Exception:
+            after = None
+        _join_read["spot"] = after[1] if after and after[0] == "join" else None
+        _join_read["at"] = now
+    spot = _join_read["spot"]
+    return (spot is not None and abs(spot[0] - cx) <= JOIN_SAME_SPOT
+            and abs(spot[1] - cy) <= JOIN_SAME_SPOT)
+
+
 def find_join_button():
     """Centre of the green "Join this game!" button while spectating, or None.
+
+    A pink or red wall behind it melts into the red leave button next to it,
+    and that neighbour is what proves it's Join (a real run sat 20 s in front
+    of a pink wall like that). Then the AI reads the words above it instead.
 
     Joining through the menu often lands in SPECTATE rather than in the match -
     a "Join this game!" prompt with a green play button, and no weapon picker.
@@ -2821,7 +3001,7 @@ def find_join_button():
            | cv2.inRange(hsv, (170, 140, 90), (180, 255, 255)))
     rn, _, rstats, rcent = cv2.connectedComponentsWithStats(red, 8)
     nlab, _, stats, cent = cv2.connectedComponentsWithStats(mask, 8)
-    best = None
+    best = maybe = None
     for i in range(1, nlab):
         x, y, bw, bh, area = stats[i]
         cx, cy = cent[i]
@@ -2847,10 +3027,40 @@ def find_join_button():
                    and abs(rcent[j][1] - cy) < bh * 0.5
                    and rstats[j][3] >= bh * 0.6 and rstats[j][2] >= bw * 0.5
                    for j in range(1, rn)):
+            if maybe is None or area > maybe[2]:
+                maybe = (float(cx), float(cy), area)
             continue
         if best is None or area > best[2]:
             best = (float(cx), float(cy), area)
+    if best is None and maybe and _join_words_at(maybe[0], maybe[1], img):
+        best = maybe
     return (best[0], best[1]) if best else None
+
+
+JOIN_AIM_WAIT = 0.10       # on the button: look once more before pressing
+JOIN_SLID = 15             # it's this far from where the click went: a miss
+
+
+def press_join(spot, settle=1.5):
+    """Click the green Play under "Join this game!". Where it really clicked,
+    or None if the mouse never got there.
+
+    The whole row slides 32px up or down when the "watching" counter shows up,
+    which is right after you land in spectate. On a real recording it slid
+    away under the mouse and the click hit nothing. So: go there, look again,
+    follow it if it moved, then press.
+    """
+    for _ in range(3):
+        move_to(int(round(spot[0])), int(round(spot[1])))
+        time.sleep(JOIN_AIM_WAIT)
+        now = find_join_button()
+        if now is None or max(abs(now[0] - spot[0]), abs(now[1] - spot[1])) <= 6:
+            break
+        spot = now
+    if not click(int(round(spot[0])), int(round(spot[1])), settle=settle,
+                 move_settle=0.03):
+        return None
+    return spot
 
 
 def find_reconnect():
@@ -3035,6 +3245,117 @@ def find_random(cal, tile, threshold, shot=None):
         return score, None
     ax, ay = cal["anchor_offset"]
     return score, (loc[0] + ax, loc[1] + ay)
+
+
+def menu_look(pos):
+    """A small grey picture of the picker's weapon grid, to tell if a click
+    changed it. pos is the Random tile, the grid's top left. None if the
+    screen can't be read."""
+    try:
+        shot = grab_gray()
+        h, w = shot.shape
+        x0, x1 = max(0, int(pos[0]) - 75), min(w, int(pos[0]) + 710)
+        y0, y1 = max(0, int(pos[1]) - 75), min(h, int(pos[1]) + 390)
+        if x1 - x0 < 40 or y1 - y0 < 40:
+            return None
+        return cv2.resize(shot[y0:y1, x0:x1], None, fx=0.25, fy=0.25,
+                          interpolation=cv2.INTER_AREA)
+    except Exception:
+        return None
+
+
+def menu_changed(a, b):
+    """How much of the grid is different between two menu_look pictures, 0-1."""
+    if a is None or b is None or a.shape != b.shape:
+        return 0.0
+    return float((cv2.absdiff(a, b) > 20).mean())
+
+
+# 1.3.3: was it really the Grenade Launcher? The moment a weapon is clicked, its
+# picture shows up in the loadout slot above the grid - in the same frame the
+# next tab does, at 0.8 of its size on the tile (2 recorded picks, 2026-12-28 and
+# -29). So the slot is compared with the tiles that were on screen before the
+# click. Only the weapon's own pixels count: the tile behind it is yellow, purple
+# or grey, the slot is dark. No words, so any skin and any language works.
+# Share of pixels with the same colour, on real pictures: the weapon that was
+# picked 0.76-0.97, any other one 0.31 at most.
+PICK_SAME = 0.60          # from here on it's the same weapon
+PICK_OTHER = 0.40         # below this it isn't
+PICK_SLOT = 36            # half the part of the slot that is compared
+PICK_TILE = (85, 78, 45)  # the part of a tile: left/right, up, down (no name)
+PICK_SCALES = (0.78, 0.80, 0.82, 0.76, 0.84, 0.74, 0.86, 0.72, 0.88)
+
+
+def _cut(img, x, y, left, up, right, down):
+    """A piece of img around (x, y), or None when it isn't all on the screen."""
+    x0, y0, x1, y1 = (int(round(v)) for v in
+                      (x - left, y - up, x + right, y + down))
+    if x0 < 0 or y0 < 0 or x1 > img.shape[1] or y1 > img.shape[0]:
+        return None
+    return img[y0:y1, x0:x1]
+
+
+def _same_weapon(slot, mask, img, x, y, g):
+    """How much of the weapon in the slot is on the tile at (x, y), 0-1."""
+    side, up, down = PICK_TILE
+    tile = _cut(img, x, y, side * g, up * g, side * g, down * g)
+    if tile is None:
+        return 0.0
+    want, m3 = slot.astype(np.float32), cv2.merge([mask] * 3).astype(np.float32)
+    best = 0.0
+    for k in PICK_SCALES:
+        t = cv2.resize(tile, None, fx=k / g, fy=k / g,
+                       interpolation=cv2.INTER_AREA)
+        if t.shape[0] < slot.shape[0] or t.shape[1] < slot.shape[1]:
+            continue
+        at = cv2.minMaxLoc(cv2.matchTemplate(
+            t.astype(np.float32), want, cv2.TM_SQDIFF, mask=m3))[2]
+        piece = t[at[1]:at[1] + slot.shape[0], at[0]:at[0] + slot.shape[1]]
+        off = cv2.absdiff(piece, slot).max(axis=2)
+        best = max(best, float((off[mask > 0] < 40).mean()))
+    return best
+
+
+def picked_weapon(before, after, pos, spot, tab_offset, g=None):
+    """What a click on the launcher's tile at `spot` picked: ("launcher" |
+    "other" | None, how much alike). before/after: the picker (BGR) right
+    before the click and once the next tab shows. None: can't tell. "other"
+    only when the slot clearly shows another weapon of that grid, never just
+    because the launcher wasn't recognised."""
+    if before is None or after is None or before.shape != after.shape:
+        return None, 0.0
+    g = max(1.0, ui_growth()) if g is None else g
+    # still the picker? Random looks the same on every tab
+    a, b = (_cut(im, pos[0], pos[1], *[50 * g] * 4) for im in (before, after))
+    if a is None or cv2.absdiff(a, b).mean() > 25:
+        return None, 0.0
+    guess = (pos[0] + tab_offset[0], pos[1] + tab_offset[1])
+    at = find_slot_box(cv2.cvtColor(before, cv2.COLOR_BGR2GRAY), guess,
+                       g) or guess
+    a, b = (_cut(im, at[0], at[1], *[PICK_SLOT * g] * 4)
+            for im in (before, after))
+    if a is None:
+        return None, 0.0
+    size = (2 * PICK_SLOT, 2 * PICK_SLOT)
+    a, b = (cv2.resize(im, size, interpolation=cv2.INTER_AREA) for im in (a, b))
+    # the weapon: whatever wasn't in the empty slot before the click
+    mask = (cv2.absdiff(a, b).max(axis=2) > 40).astype(np.uint8)
+    mask = cv2.erode(mask, np.ones((2, 2), np.uint8))
+    if mask.mean() < 0.10 or b[mask > 0].std() < 12:
+        return None, 0.0
+    like = _same_weapon(b, mask, before, spot[0], spot[1], g)
+    if like >= PICK_SAME:
+        return "launcher", like
+    if like >= PICK_OTHER:
+        return None, like
+    pitch = AUTO_PITCH * g
+    for n in range(1, 20):
+        x, y = pos[0] + (n % 5) * pitch, pos[1] + (n // 5) * pitch
+        if max(abs(x - spot[0]), abs(y - spot[1])) < pitch / 2:
+            continue
+        if _same_weapon(b, mask, before, x, y, g) >= PICK_SAME:
+            return "other", like
+    return None, like
 
 
 # ------------------------------------------------------------------ app ---
@@ -3288,8 +3609,9 @@ def release_info(timeout=6.0, tag=None):
     sha256, exe (url of the release's GlassMacro.exe or None), exe_sha256,
     notes (the release notes as written on GitHub, Markdown, or "").
 
-    From 1.2.2 an update downloads the exe itself; the zip is only still
-    published for versions up to 1.2.1, whose updater knows nothing else.
+    From 1.3.3 a release has only the zip (a small exe and its folder), which
+    every version since 1.1 can install. 1.2.2 to 1.3.2 took a lone exe
+    first when there was one.
 
     Never raises - no network, a GitHub outage or a rate limit all just mean
     "no news", and the app carries on exactly as before.
@@ -3393,16 +3715,12 @@ def notes_text(body, max_lines=NOTES_MAX_LINES, max_chars=NOTES_MAX_CHARS):
 
 
 def update_sources(info):
-    """What an update can install from, best first: [(kind, url, sha256)].
-    The exe when the release has one (one 56 MB download, nothing to
-    unpack), else the zip. Empty when neither is there with its fingerprint
-    - then the release page does it by hand."""
-    out = []
-    for kind, url_key, sha_key in (("exe", "exe", "exe_sha256"),
-                                   ("zip", "zip", "sha256")):
-        if (info or {}).get(url_key) and info.get(sha_key):
-            out.append((kind, info[url_key], info[sha_key]))
-    return out
+    """What an update can install from: [(kind, url, sha256)]. The release's
+    GlassMacro.exe - from 1.3.3 a release has nothing else. Empty when it has
+    no exe with its fingerprint: then the release page does it by hand."""
+    if (info or {}).get("exe") and info.get("exe_sha256"):
+        return [("exe", info["exe"], info["exe_sha256"])]
+    return []
 
 
 def latest_release(timeout=6.0):
@@ -3461,8 +3779,9 @@ def stage_update(zip_path, stage_dir):
         z.extractall(root)
     for folder in (os.path.join(root, "GlassMacro"), root):
         exe = os.path.join(folder, "GlassMacro.exe")
-        if os.path.isfile(exe) and os.path.isdir(os.path.join(folder,
-                                                              "_internal")):
+        if os.path.isfile(exe) and any(
+                os.path.isdir(os.path.join(folder, d))
+                for d in (FILES_DIR, "_internal")):
             # every file and its size, so the swap can refuse to install a
             # staging copy that lost files after unpacking
             sizes = {}
@@ -3542,9 +3861,19 @@ def restart_command(pid):
     return [exe, os.path.abspath(__file__), "--after", str(pid)]
 
 
+# GlassMacro.exe opens the app again when it closes with this (GlassMacro.iss)
+REOPEN_CODE = 77
+_reopen = False
+
+
 def restart_self(pid, popen=None):
     """Start the new copy (it waits for this one to close). The Misc page's
     Restart now - a theme or font only takes at start-up."""
+    if unpacked_copy():
+        # GlassMacro.exe is waiting for this copy to close, and only one can be
+        # open at a time: ask it to open the app again
+        globals()["_reopen"] = True
+        return
     cmd = restart_command(pid)
     env = dict(os.environ)
     # a one-file build that starts itself again would otherwise share THIS
@@ -3556,12 +3885,15 @@ def restart_self(pid, popen=None):
                                 creationflags=0x00000008 | 0x00000200)
 
 
-# GlassMacro is ONE exe from 1.2.0 on. Its update zip still has an _internal
-# folder (older versions only install a zip with GlassMacro.exe and _internal),
-# holding just this note: the new build is the exe alone, so the swap puts in
-# only the exe and retires the install's old _internal folder.
+# From 1.3.3 the app is built as a small exe with its parts in this folder next
+# to it, all as plain files. (Python packed inside one exe, as 1.2.0 to 1.3.2
+# were, is what antivirus apps like least.) People never see it: GlassMacro.exe
+# unpacks it the first time and runs it - see own_exe().
+FILES_DIR = "GlassMacro files"
+# 1.2.0 to 1.3.2 were ONE exe. Their update zip had an _internal holding just
+# this note: the swap puts in only the exe and retires an old _internal.
 ONEFILE_MARK = "onefile.txt"
-# Every folder build of GlassMacro has its icon in _internal. A one exe kept in
+# Every folder build of GlassMacro has its icon in that folder. An exe kept in
 # Downloads can sit next to ANOTHER app's _internal, so only one with this in
 # it is retired.
 OWN_MARK = "glassmacro.ico"
@@ -3573,15 +3905,23 @@ def is_onefile_build(src_dir):
     return os.path.isfile(os.path.join(src_dir, "_internal", ONEFILE_MARK))
 
 
-def swap_in_update(src_dir, dst_dir, manifest=None, tries=60):
-    """Put the new GlassMacro.exe and _internal from src_dir into dst_dir.
-    A one-file build (ONEFILE_MARK) is the exe alone: only the exe goes in,
-    and an old _internal in dst_dir is retired with it, but only GlassMacro's
-    own (OWN_MARK): another app's is left alone.
+def parts_folder(src_dir):
+    """The folder the build in src_dir keeps its parts in: FILES_DIR from
+    1.3.3, "_internal" before 1.2.0, None when it is one exe."""
+    if os.path.isdir(os.path.join(src_dir, FILES_DIR)):
+        return FILES_DIR
+    return None if is_onefile_build(src_dir) else "_internal"
 
-    The slow part - copying 160 MB - goes into _internal.new and
+
+def swap_in_update(src_dir, dst_dir, manifest=None, tries=60):
+    """Put the new GlassMacro.exe and its folder of parts from src_dir into
+    dst_dir. The folder of the version before is retired with it: FILES_DIR,
+    or an _internal that is GlassMacro's own (OWN_MARK). Another app's
+    _internal is left alone.
+
+    The slow part - copying 140 MB - goes into "<folder>.new" and
     GlassMacro.exe.new NEXT TO the install, which stays complete and
-    runnable the whole time. Only once the old exe is free do three quick
+    runnable the whole time. Only once the old exe is free do a few quick
     renames switch over, and if any of them fails they are undone. A first
     version moved the old files aside before copying, and anything that
     went wrong mid-copy (someone reopening GlassMacro, antivirus holding a
@@ -3590,37 +3930,45 @@ def swap_in_update(src_dir, dst_dir, manifest=None, tries=60):
     True when switched; False when nothing changed. Nothing else in dst_dir
     is ever touched.
     """
-    internal = os.path.join(dst_dir, "_internal")
-    new_int, old_int = internal + ".new", internal + ".old"
+    parts = parts_folder(src_dir)
     exe = os.path.join(dst_dir, "GlassMacro.exe")
     new_exe = exe + ".new"
-    onefile = is_onefile_build(src_dir)
-    ours = not onefile or os.path.isfile(os.path.join(internal, OWN_MARK))
+    new_dir = os.path.join(dst_dir, parts + ".new") if parts else None
+    retire = []                            # the old version's folders
+    for name in (FILES_DIR, "_internal"):
+        folder = os.path.join(dst_dir, name)
+        own = os.path.isfile(os.path.join(folder, OWN_MARK))
+        if name == FILES_DIR and parts == name and os.path.isdir(folder) \
+                and not own and os.listdir(folder):
+            raise RuntimeError(f'another folder called "{name}" is in the way')
+        if own or name == parts:
+            for leftover in (folder + ".new", folder + ".old"):
+                shutil.rmtree(leftover, ignore_errors=True)
+            if os.path.isdir(folder):
+                retire.append(folder)
 
     def drop_new():
-        if ours:
-            shutil.rmtree(new_int, ignore_errors=True)
+        if new_dir:
+            shutil.rmtree(new_dir, ignore_errors=True)
         try:
             os.remove(new_exe)
         except OSError:
             pass
 
-    if ours:
-        for leftover in (new_int, old_int):
-            shutil.rmtree(leftover, ignore_errors=True)
     # 1. copy, and check the copy against the list made at unpacking
     try:
-        if not onefile:
-            shutil.copytree(os.path.join(src_dir, "_internal"), new_int)
+        if parts:
+            shutil.copytree(os.path.join(src_dir, parts), new_dir)
         shutil.copy2(os.path.join(src_dir, "GlassMacro.exe"), new_exe)
         for rel, size in (manifest or {}).items():
             # only the app is installed; extras that ride along in the
             # download (README.txt, LICENSE.txt) aren't part of the check
-            if rel != "GlassMacro.exe" and (onefile or not rel.startswith("_internal" + os.sep)):
+            if rel == "GlassMacro.exe":
+                here = new_exe
+            elif parts and rel.startswith(parts + os.sep):
+                here = os.path.join(new_dir, rel[len(parts) + 1:])
+            else:
                 continue
-            here = (new_exe if rel == "GlassMacro.exe" else
-                    os.path.join(dst_dir, rel.replace("_internal",
-                                                      "_internal.new", 1)))
             if not os.path.isfile(here) or os.path.getsize(here) != size:
                 raise RuntimeError(f"the new files are incomplete ({rel})")
     except Exception:
@@ -3639,27 +3987,33 @@ def swap_in_update(src_dir, dst_dir, manifest=None, tries=60):
         drop_new()
         return False
     # 3. switch with renames; undo them if any fails
-    had_old = ours and os.path.isdir(internal)
+    moved = []
+
+    def move(old, new):
+        os.rename(old, new)
+        moved.append((old, new))
+
+    def put_back():
+        for old, new in reversed(moved):
+            os.rename(new, old)
+
     try:
-        if had_old:
-            os.rename(internal, old_int)     # fails if anything runs from it
+        for folder in retire:
+            move(folder, folder + ".old")    # fails if anything runs from it
     except OSError:
+        put_back()
         drop_new()
         return False
-    moved_in = False
     try:
-        if not onefile:
-            os.rename(new_int, internal)
-            moved_in = True
+        if parts:
+            move(new_dir, os.path.join(dst_dir, parts))
         os.replace(new_exe, exe)
     except Exception:
-        if moved_in:
-            os.rename(internal, new_int)
-        if had_old:
-            os.rename(old_int, internal)
+        put_back()
         drop_new()
         raise
-    shutil.rmtree(old_int, ignore_errors=True)
+    for folder in retire:
+        shutil.rmtree(folder + ".old", ignore_errors=True)
     return True
 
 
@@ -4510,6 +4864,134 @@ def show_whats_new(version, notes, page=None, on_shown=None):
                     yes_no=False, on_shown=on_shown)
 
 
+class UpdateWindow:
+    """The box after Yes in the update pop-up: "Updating..." with Windows'
+    green bar while it downloads (Cancel stops it), then the same box says
+    "Your update is ready to install." with Install / Later.
+
+    open() returns False when Windows can't show it: the update then goes on
+    without it, as it did up to 1.3.2. The box runs on its own thread; the
+    update's worker thread drives it. on_shown(hwnd, page) is called when a
+    page is up (the tests take its picture there)."""
+    INSTALL, LATER, CANCEL = 101, 102, 2
+
+    def __init__(self, version, on_shown=None):
+        self.version, self.on_shown = version, on_shown
+        self.page, self.choice, self.hwnd = None, None, None
+        self._up, self._gone = threading.Event(), threading.Event()
+        self._keep = []              # what Windows still points at
+        self._u = None
+
+    @property
+    def cancelled(self):
+        return self.choice == "cancel"
+
+    def _config(self, page):
+        cfg = _TASKDIALOGCONFIG()
+        cfg.cbSize = ctypes.sizeof(_TASKDIALOGCONFIG)
+        cfg.dwFlags = 0x0002 | 0x0008            # USE_HICON_MAIN | ALLOW_CANCEL
+        cfg.pszWindowTitle = "GlassMacro"
+        cfg.hMainIcon = self._big or ctypes.windll.user32.LoadIconW(
+            None, ctypes.cast(ctypes.c_void_p(32516), wintypes.LPCWSTR))
+        cfg.cxWidth = 200                        # as wide on both pages
+        cfg.pfCallback = ctypes.cast(self._callback, ctypes.c_void_p).value
+        if page == "ready":
+            buttons = (_TDBUTTON * 2)(_TDBUTTON(self.INSTALL, "Install"),
+                                      _TDBUTTON(self.LATER, "Later"))
+            cfg.pszContent = (f"Your update is ready to install.\n"
+                              f"GlassMacro will close and open again as "
+                              f"v{self.version}.")
+            cfg.cButtons, cfg.pButtons = 2, buttons
+            cfg.nDefaultButton = self.INSTALL
+            self._keep.append(buttons)
+        else:
+            cfg.dwFlags |= 0x0200                # SHOW_PROGRESS_BAR
+            cfg.dwCommonButtons = 0x8            # Cancel
+            cfg.pszContent = "Updating...\nStarting the download"
+        self._keep.append(cfg)
+        return cfg
+
+    def _event(self, hwnd, msg, wparam, lparam, data):
+        if msg in (0, 1):                        # TDN_CREATED, TDN_NAVIGATED
+            self.hwnd = hwnd
+            for which, icon in ((1, self._big), (0, self._small or self._big)):
+                if icon:                         # the gem in the title bar
+                    self._u.SendMessageW(hwnd, 0x80, which, icon)
+            self._up.set()
+            if self.on_shown:
+                try:
+                    self.on_shown(hwnd, self.page)
+                except Exception:
+                    pass
+        elif msg == 2 and self.choice is None:   # TDN_BUTTON_CLICKED
+            if self.page == "ready":
+                self.choice = ("install" if wparam == self.INSTALL
+                               else "later")
+            else:
+                self.choice = "cancel"
+        elif msg == 5:                           # TDN_DESTROYED
+            self.hwnd = None
+        return 0
+
+    def open(self, page="download"):
+        """Show it. True once it is on the screen."""
+        def run():
+            try:
+                fn = _task_dialog_function()
+                if fn is None:
+                    return
+                self._u = ctypes.WinDLL("user32")
+                self._u.SendMessageW.argtypes = [
+                    wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                    ctypes.c_void_p]
+                self._u.SendMessageW.restype = ctypes.c_ssize_t
+                self._big, self._small = _gem_icon(32), _gem_icon(16)
+                self._callback = _TDCALLBACK(self._event)
+                self.page = page
+                fn(ctypes.byref(self._config(page)), None, None, None)
+            except Exception:
+                pass
+            finally:
+                self.hwnd = None
+                self._gone.set()
+                self._up.set()
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception:
+            return False
+        self._up.wait(5)
+        return bool(self.hwnd)
+
+    def _send(self, msg, wparam, lparam=None):
+        hwnd = self.hwnd
+        if hwnd:
+            self._u.SendMessageW(hwnd, msg, wparam, lparam)
+
+    def progress(self, percent, text):
+        """Move the green bar and say what is going on under "Updating..."."""
+        if self.page != "download":
+            return
+        self._send(0x400 + 106, max(0, min(100, int(percent))))
+        line = ctypes.create_unicode_buffer(f"Updating...\n{text}")
+        self._send(0x400 + 108, 0, ctypes.addressof(line))    # the text
+
+    def ask_install(self):
+        """Turn it into "Your update is ready to install." and wait.
+        'install', 'later', or 'cancel' (pressed just before)."""
+        if self.choice is None and self.page == "download":
+            self.page = "ready"
+            cfg = self._config("ready")
+            self._send(0x400 + 101, 0, ctypes.addressof(cfg))  # NAVIGATE_PAGE
+        self._gone.wait()
+        return self.choice or "later"
+
+    def close(self):
+        if self.choice is None:
+            self.choice = "closed"
+        self._send(0x400 + 102, self.LATER if self.page == "ready"
+                   else self.CANCEL)                           # CLICK_BUTTON
+
+
 class WarningPopup:
     """Shows Windows' warning pop-up. show() blocks until it is closed, so
     run it on its own thread - never on the Tk thread."""
@@ -4795,6 +5277,8 @@ class GlassMacro(ctk.CTk):
                               (36, ref(SUBTLE)),         # caption text
                               (34, ref(LINE))):          # border
                 dwm(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
+            if unpacked_copy():
+                pin_to_own_exe(hwnd)
         except Exception:
             pass
 
@@ -9116,7 +9600,19 @@ class GlassMacro(ctk.CTk):
         self._ask_update()
 
     def _open_update(self):
-        """The header link: ask again, the same way."""
+        """The header link: ask again, the same way - or, after Later, offer
+        the update that is already downloaded."""
+        if getattr(self, "_updating", False):
+            return
+        ready = getattr(self, "_update_ready", None)
+        if ready and os.path.isfile(ready):
+            if self.running:
+                self._toast("Stop GlassMacro first, then install", "warn")
+                return
+            self._updating = True
+            threading.Thread(target=self._offer_install, args=(
+                self._update_info, ready), daemon=True).start()
+            return
         self._update_asked = False
         self._ask_update()
 
@@ -9189,7 +9685,7 @@ class GlassMacro(ctk.CTk):
             return False
         if not update_sources(self._update_info):
             return False
-        here = os.path.dirname(os.path.abspath(sys.executable))
+        here = os.path.dirname(own_exe())
         probe = os.path.join(here, ".glassmacro-write-test")
         try:
             with open(probe, "w") as fh:
@@ -9215,13 +9711,20 @@ class GlassMacro(ctk.CTk):
                          daemon=True).start()
 
     def _update_job(self, info):
-        """Worker thread: download, check, unpack, then hand over to the new
-        version and close. Any failure: nothing changes."""
+        """Worker thread: download, check and unpack behind the "Updating..."
+        box, then hand over to the new version once Install is pressed. Any
+        failure, Cancel or Later: nothing changes."""
+        win = None
         try:
+            win = UpdateWindow(info["version"])
+            if not win.open() and not win.cancelled:
+                win = None                # no box: update the way 1.3.2 did
             os.makedirs(UPDATE_DIR, exist_ok=True)
             shown = [-1]
 
             def progress(done, total):
+                if win and win.cancelled:
+                    raise RuntimeError("cancelled")     # ends the download
                 pct = int(done * 100 / total) if total else 0
                 if pct != shown[0]:
                     shown[0] = pct
@@ -9229,8 +9732,8 @@ class GlassMacro(ctk.CTk):
                     self._ui(lambda p=pct, m=mb: self.set_state(
                         f"Updating to {info['version']}",
                         f"Downloading \u00b7 {p}%{m}", ACCENT))
-            # the exe first; if that download fails, the zip (while releases
-            # still carry one) before giving up
+                    if win:
+                        win.progress(pct, f"Downloading \u00b7 {pct}%{mb}")
             got = None
             for kind, url, sha in update_sources(info):
                 path = os.path.join(UPDATE_DIR,
@@ -9239,8 +9742,15 @@ class GlassMacro(ctk.CTk):
                 if download_update(url, sha, path, progress):
                     got = (kind, path)
                     break
+                if win and win.cancelled:
+                    break
                 self._ui(lambda k=kind: self.log(
                     f"update: the {k} download didn't arrive in one piece"))
+            if win and win.cancelled:
+                self._drop_download()
+                self._updating = False
+                self._ui(self._update_cancelled)
+                return
             if not got:
                 raise RuntimeError("the download didn't arrive in one piece")
             kind, dl_path = got
@@ -9248,6 +9758,9 @@ class GlassMacro(ctk.CTk):
                 f"Updating to {info['version']}",
                 "Unpacking..." if k == "zip" else "Getting it ready...",
                 ACCENT))
+            if win:
+                win.progress(100, "Unpacking..." if kind == "zip"
+                             else "Getting it ready...")
             new_exe = stage_update_patiently(
                 dl_path, os.path.join(UPDATE_DIR, "new"),
                 on_wait=lambda n: self._ui(lambda: self.set_state(
@@ -9260,9 +9773,44 @@ class GlassMacro(ctk.CTk):
                 pass
             if not new_exe:
                 raise RuntimeError("the download wasn't a GlassMacro build")
-            here = os.path.dirname(os.path.abspath(sys.executable))
+            if win and win.cancelled:
+                self._drop_download()
+                self._updating = False
+                self._ui(self._update_cancelled)
+                return
+        except Exception as exc:
+            if win:
+                win.close()
+            self._updating = False
+            self._ui(lambda e=str(exc): self._update_failed(e))
+            return
+        self._offer_install(info, new_exe, win)
+
+    def _offer_install(self, info, new_exe, win=None):
+        """Worker thread: "Your update is ready to install." - and on Install
+        hand over to the new version and close. Later keeps it: the link at
+        the bottom left then says Install."""
+        try:
+            self._ui(lambda: self.set_state(
+                "Your update is ready", f"Press Install to get "
+                f"{info['version']}.", ACCENT))
+            if win is None and getattr(self, "_update_ready", None):
+                win = UpdateWindow(info["version"])
+                if not win.open("ready"):
+                    win = None
+            if win:
+                play_foreground_sound()
+                choice = win.ask_install()
+                self._ui(lambda c=choice: self.log(f"update ready: {c}"))
+                if choice != "install":
+                    self._updating = False
+                    self._update_ready = new_exe
+                    self._ui(self._update_later)
+                    return
+            here, name = os.path.split(own_exe())
             subprocess.Popen(
-                [new_exe, "--finish-update", here, str(os.getpid()), APP_VER],
+                [new_exe, "--finish-update", here, str(os.getpid()), APP_VER,
+                 name],
                 cwd=os.path.dirname(new_exe), close_fds=True,
                 creationflags=0x00000008 | 0x00000200)  # DETACHED, NEW_GROUP
             self._ui(lambda: self.log(
@@ -9272,6 +9820,27 @@ class GlassMacro(ctk.CTk):
         except Exception as exc:
             self._updating = False
             self._ui(lambda e=str(exc): self._update_failed(e))
+
+    @staticmethod
+    def _drop_download():
+        """After Cancel: no 58 MB left behind."""
+        shutil.rmtree(os.path.join(UPDATE_DIR, "new"), ignore_errors=True)
+        try:
+            for name in os.listdir(UPDATE_DIR):
+                if re.fullmatch(r"GlassMacro-v[\d.]+\.(zip|exe)(\.part)?", name):
+                    os.remove(os.path.join(UPDATE_DIR, name))
+        except OSError:
+            pass
+
+    def _update_cancelled(self):
+        self.log("update: cancelled - nothing changed")
+        self.set_state("Ready", "The update was cancelled. Nothing changed.")
+
+    def _update_later(self):
+        version = self._update_info["version"]
+        self.lnk_update.configure(text=f"Install update {version} \u203a")
+        self.set_state("Ready", f"Update {version} is downloaded. Install it "
+                                f"at the bottom left whenever you want.")
 
     def _update_failed(self, why):
         self.log(f"update failed: {why}")
@@ -9300,7 +9869,7 @@ class GlassMacro(ctk.CTk):
             time.sleep(20)
             # reopened by an older hand-over, this app may be standing in
             # the staging folder itself - step out, or it can't be deleted
-            here = os.path.dirname(os.path.abspath(sys.executable))
+            here = os.path.dirname(own_exe())
             try:
                 if os.path.abspath(os.getcwd()).lower().startswith(
                         os.path.abspath(UPDATE_DIR).lower()):
@@ -9308,9 +9877,9 @@ class GlassMacro(ctk.CTk):
             except OSError:
                 pass
             shutil.rmtree(os.path.join(UPDATE_DIR, "new"), ignore_errors=True)
-            shutil.rmtree(os.path.join(
-                os.path.dirname(os.path.abspath(sys.executable)),
-                "_internal.old"), ignore_errors=True)
+            for name in (FILES_DIR, "_internal"):
+                shutil.rmtree(os.path.join(here, name + ".old"),
+                              ignore_errors=True)
         threading.Thread(target=tidy, daemon=True).start()
 
     def _whats_new(self):
@@ -9700,6 +10269,8 @@ class GlassMacro(ctk.CTk):
         ("AI check: holding", "Wrong weapon in hand",
          "Not the Grenade Launcher · the AI checks the next picker.",
          "AMBER", None),
+        ("that picked another weapon", "Wrong weapon picked",
+         "Going back for the Grenade Launcher.", "AMBER", None),
         ("AI check: the Grenade Launcher is at", "AI fixed the launcher",
          "The setup pointed at another weapon · fixed.", "GREEN", None),
         ("AI setup: the screen changed", "Screen changed",
@@ -11604,6 +12175,96 @@ class GlassMacro(ctk.CTk):
                 return
             time.sleep(0.5)
 
+    def _join_prompt(self):
+        """Where Join this game! is if we're in spectate, or None: by colour,
+        and if that sees nothing the AI reads the words."""
+        jb = find_join_button()
+        if jb:
+            return jb
+        try:
+            after = read_after_ffa()
+        except Exception:
+            after = None
+        return after[1] if after and after[0] == "join" else None
+
+    def _wait_for_match(self, log, wait, gone, spot=None):
+        """Wait for the weapon picker, pressing Join this game! whenever it
+        shows. spot: press it here first. True: in a match. False: it did not
+        take. None: stopped, or Roblox isn't in front any more."""
+        clicked, clicked_at, slips = None, float("-inf"), 0
+        if spot:
+            if gone():
+                return None
+            clicked = press_join(spot, settle=1.2)
+            if clicked is None:
+                return None
+            clicked_at = time.time()
+        log(f"  waiting {wait:.0f}s for the weapon picker")
+        end = time.time() + wait
+        longer = False
+        read_at = time.time()
+        # Join clicks give the picker more time - up to this, so a Join
+        # button that never works can't keep the wait going for ever
+        join_cap = end + 2 * JOIN_PICKER_WAIT
+        while True:
+            if time.time() >= end:
+                # still on the loading screen: walking the menu again
+                # would only click on it, so give the teleport more time
+                if longer:
+                    return False
+                try:
+                    still = read_after_ffa()
+                except Exception:
+                    still = None
+                if not (still and still[0] == "teleport"):
+                    return False
+                longer = True
+                log("  still teleporting - waiting a bit longer")
+                end = time.time() + REJOIN_TELEPORT_EXTRA
+                continue
+            if not self.running or not focused():
+                return None
+            try:
+                _p = self._picker_up_now()
+            except Exception:
+                _p = False
+            if _p:
+                log("  in a match")
+                return True
+            jb = find_join_button()
+            if (not jb and time.time() - read_at >= JOIN_LOOK_EVERY
+                    and time.time() - clicked_at >= JOIN_RECLICK_GAP):
+                # nothing by colour (the map can be the same green): the AI
+                # reads the whole screen for "Join this game!"
+                jb = self._join_prompt()
+                read_at = time.time()
+            if jb:
+                if gone():
+                    return None
+                since = time.time() - clicked_at
+                slid = (clicked is not None and slips < 2
+                        and max(abs(jb[0] - clicked[0]),
+                                abs(jb[1] - clicked[1])) > JOIN_SLID)
+                if since >= JOIN_RECLICK_GAP or slid:
+                    if slid and since < JOIN_RECLICK_GAP:
+                        slips += 1
+                        log("  the button moved - clicking Join this game "
+                            "again")
+                    else:
+                        log("  landed in spectate - clicking Join this game")
+                    clicked = press_join(jb) or jb
+                    clicked_at = time.time()
+                    end = min(join_cap,
+                              max(end, clicked_at + JOIN_PICKER_WAIT))
+                else:
+                    time.sleep(0.3)
+                continue
+            # jump only. At this point the loadout has not been chosen,
+            # so there is no weapon to fire - and if the join did not take
+            # we may still be on a menu, where a click presses something.
+            tap_space()
+            time.sleep(0.35)
+
     def rejoin_ffa(self, log):
         """Walk the lobby menu into a Free For All, and check it actually took.
 
@@ -11658,24 +12319,38 @@ class GlassMacro(ctk.CTk):
             if picker_up():
                 log("  match started - stopping the join")
                 return True
+            # in spectate there is no menu to walk: the clicks meant for it
+            # land on the red Leave button. Press Join instead
+            spot = None if find_play_button() else self._join_prompt()
+            if spot:
+                log("  already in spectate - pressing Join this game")
+                took = self._wait_for_match(log, REJOIN_CONFIRM, gone, spot)
+                if took is not False:
+                    return bool(took)
+                continue
             log("  clicking Play")
             # the main hub's Play is found by colour (a reward banner can sit
             # on the remembered spot); anywhere else, the remembered spot
             seen = find_play_button()
             px, py = (int(round(seen[0])), int(round(seen[1]))) if seen else play
-            if gone() or not click(px, py, settle=1.6):
+            before = list_picture()
+            if gone() or not click(px, py, settle=0.2):
                 return False
+            wait_menu_open(before, 1.4, stop=gone)
             if picker_up():
                 log("  match started - stopping the join")
                 return True
             if gone():
                 return False
             secs = self.ffa_scroll()
-            log(f"  scrolling to the bottom ({secs:.0f}s)")
-            scroll_down_for(ffa[0], ffa[1], secs, stop=gone)
+            log("  scrolling to the bottom")
+            # fast only when the AI can check it really got there
+            fast = scroll_down_for(ffa[0], ffa[1], secs, stop=gone,
+                                   watch=ai_available()) == "bottom"
             if gone():
                 return False
-            time.sleep(0.8)
+            if not fast:
+                time.sleep(0.8)
             if gone():
                 return False
             if picker_up():
@@ -11686,6 +12361,29 @@ class GlassMacro(ctk.CTk):
                 seen = find_ffa_title()
             except Exception:
                 seen = None
+            if fast and not seen:
+                # stopped too early (a lag spike looks like the end of the
+                # list), or a name it can't read: the slow way, then look again
+                log("  Free For All isn't there yet - scrolling a bit more")
+                scroll_down_for(ffa[0], ffa[1], secs, stop=gone)
+                if gone():
+                    return False
+                time.sleep(0.8)
+                try:
+                    seen = find_ffa_title()
+                except Exception:
+                    seen = None
+            if not seen:
+                # never click the remembered spot in spectate: the red Leave
+                # button is right there
+                spot = self._join_prompt()
+                if spot:
+                    log("  landed in spectate - pressing Join this game")
+                    took = self._wait_for_match(log, REJOIN_CONFIRM, gone,
+                                                spot)
+                    if took is not False:
+                        return bool(took)
+                    continue
             if seen:
                 fx, fy = int(round(seen[0])), int(round(seen[1]))
                 log(f"  choosing Free For All - the AI read it at ({fx}, {fy})")
@@ -11707,7 +12405,7 @@ class GlassMacro(ctk.CTk):
             except Exception:
                 after = None
             wait = REJOIN_CONFIRM
-            clicked_join = float("-inf")
+            spot = None
             if after and after[0] == "teleport":
                 log("  teleporting into the game - the AI saw it, "
                     "no Play to press")
@@ -11716,68 +12414,19 @@ class GlassMacro(ctk.CTk):
                 jb = find_join_button()           # by colour, when it shows
                 spot = jb or (after[1] if after else None)
                 if spot:
-                    px, py = int(round(spot[0])), int(round(spot[1]))
                     log(f"  clicking Play to join - the AI found it under "
-                        f"\"Join this game!\" at ({px}, {py})")
+                        f"\"Join this game!\" at ({spot[0]:.0f}, "
+                        f"{spot[1]:.0f})")
                 else:
                     px, py = go[0], go[1] - GO_CLICK_UP
                     log(f"  clicking Play to join ({GO_CLICK_UP}px higher)")
-                if gone() or not click(px, py, settle=1.2):
-                    return False
-                if spot:
-                    clicked_join = time.time()
+                    if gone() or not click(px, py, settle=1.2):
+                        return False
 
             # did it actually land in a match?
-            log(f"  waiting {wait:.0f}s for the weapon picker")
-            end = time.time() + wait
-            longer = False
-            joined_at = clicked_join
-            # Join clicks give the picker more time - up to this, so a Join
-            # button that never works can't keep the wait going for ever
-            join_cap = end + 2 * JOIN_PICKER_WAIT
-            while True:
-                if time.time() >= end:
-                    # still on the loading screen: walking the menu again
-                    # would only click on it, so give the teleport more time
-                    if longer:
-                        break
-                    try:
-                        still = read_after_ffa()
-                    except Exception:
-                        still = None
-                    if not (still and still[0] == "teleport"):
-                        break
-                    longer = True
-                    log("  still teleporting - waiting a bit longer")
-                    end = time.time() + REJOIN_TELEPORT_EXTRA
-                    continue
-                if not self.running or not focused():
-                    return False
-                try:
-                    _p = self._picker_up_now()
-                except Exception:
-                    _p = False
-                if _p:
-                    log("  in a match")
-                    return True
-                jb = find_join_button()
-                if jb:
-                    if gone():
-                        return False
-                    if time.time() - joined_at >= JOIN_RECLICK_GAP:
-                        log("  landed in spectate - clicking Join this game")
-                        click(jb[0], jb[1], settle=1.5)
-                        joined_at = time.time()
-                        end = min(join_cap,
-                                  max(end, joined_at + JOIN_PICKER_WAIT))
-                    else:
-                        time.sleep(0.3)
-                    continue
-                # jump only. At this point the loadout has not been chosen,
-                # so there is no weapon to fire - and if the join did not take
-                # we may still be on a menu, where a click presses something.
-                tap_space()
-                time.sleep(0.35)
+            took = self._wait_for_match(log, wait, gone, spot)
+            if took is not False:
+                return bool(took)
 
         log("  could not get into a match after "
             f"{REJOIN_TRIES} tries")
@@ -11836,7 +12485,7 @@ class GlassMacro(ctk.CTk):
 
     def toggle_run(self):
         if getattr(self, "_updating", False):
-            self.log("updating - GlassMacro will reopen in a moment")
+            self.log("updating - finish or close the update window first")
             return
         if self.running:
             self.running = False
@@ -12292,11 +12941,21 @@ class GlassMacro(ctk.CTk):
         self.session_start = None
         self._ui(lambda: self._status("IDLE", SUBTLE))
 
-    def _snap(self, pos, gx, gy, tag):
-        """Save what the screen looked like, with the click marked."""
+    def _snap(self, pos, gx, gy, tag, img=None):
+        """Save what the screen looked like, with the click marked. The
+        picture is taken right here; drawing on it and writing the file happen
+        on the side, so a pick never waits for the disk."""
+        try:
+            img = (grab_bgr() if img is None else img).copy()
+        except Exception as exc:
+            self._ui(lambda e=str(exc): self.log(f"  could not save shot: {e}"))
+            return
+        threading.Thread(target=self._snap_save, args=(img, pos, gx, gy, tag),
+                         daemon=True).start()
+
+    def _snap_save(self, img, pos, gx, gy, tag):
         try:
             os.makedirs(SHOT_DIR, exist_ok=True)
-            img = grab_bgr().copy()
             # where Random was matched
             cv2.circle(img, (int(pos[0]), int(pos[1])), 26, (0, 255, 0), 3)
             cv2.putText(img, "RANDOM", (int(pos[0]) - 40, int(pos[1]) - 34),
@@ -12316,10 +12975,105 @@ class GlassMacro(ctk.CTk):
         except Exception as exc:
             self._ui(lambda e=str(exc): self.log(f"  could not save shot: {e}"))
 
+    def _pick_still(self, pos):
+        """Wait until the picker has stopped moving, SETTLE at most."""
+        end = time.time() + SETTLE
+        was = menu_look(pos)
+        while time.time() < end:
+            time.sleep(min(PICK_LOOK_GAP, max(0.0, end - time.time())))
+            now = menu_look(pos)
+            if (was is not None and now is not None
+                    and menu_changed(was, now) < PICK_STILL):
+                return
+            was = now
+
+    def _pick_moved(self, pos, was):
+        """After a click: wait until the menu shows something else (the next
+        tab, or the game once it closes). False if nothing changed within
+        BETWEEN_CLICKS. When the screen can't be read it waits that long, like
+        every version before 1.3.3 did, and says True."""
+        if was is None:
+            time.sleep(BETWEEN_CLICKS)
+            return True
+        end = time.time() + BETWEEN_CLICKS
+        while self.running:
+            if menu_changed(was, menu_look(pos)) >= PICK_CHANGED:
+                time.sleep(PICK_READY)
+                return True
+            if time.time() >= end:
+                return False
+            time.sleep(PICK_LOOK_GAP)
+        return True
+
+    def _pick_click(self, x, y, pos, move_settle, still):
+        """One click in the picker, then on as soon as the menu moves on. If
+        nothing changed and still() says the tile is there, the click got lost:
+        once more. False if the cursor would not move."""
+        for again in (False, True):
+            seen = {}
+            if not click(x, y, settle=0.0, move_settle=move_settle, fast=True,
+                         look=lambda: seen.update(was=menu_look(pos))):
+                return False
+            if self._pick_moved(pos, seen.get("was")) or again:
+                return True
+            if not self.running or not focused() or not still():
+                return True
+            self._ui(lambda: self.log("  that click did nothing - once more"))
+        return True
+
+    def _picked(self, before, pos, spot):
+        """Right after the launcher's click: what is in the loadout slot?
+        "launcher", "other", or None when it can't tell (that changes nothing)."""
+        if not self.cal.get("tab_offset") or not self.running:
+            return None
+        try:
+            what, like = picked_weapon(before, grab_bgr(), pos, spot,
+                                       self.cal["tab_offset"])
+        except Exception:
+            what, like = None, 0.0
+        if what == "launcher":
+            self._ui(lambda: self.log(
+                f"  checked: it's the Grenade Launcher (match {like:.2f})"))
+        elif what == "other":
+            self._ui(lambda: self.log(
+                f"NOTE: that picked another weapon, not the Grenade Launcher "
+                f"(match {like:.2f}) - going back for it"))
+        else:
+            self._ui(lambda: self.log(
+                f"  couldn't check what it picked (match {like:.2f})"))
+        return what
+
+    def _pick_again(self, before, pos, spot):
+        """The click picked another weapon: back to the weapons tab and click
+        the launcher, once. When that doesn't work either, the rest of the
+        loadout is still picked, and the AI reads the next picker first.
+        before: the picker from before the first click, its slot still empty."""
+        self._recheck_pick = True
+        if not self.running or not focused():
+            return
+        click(pos[0] + self.cal["tab_offset"][0],
+              pos[1] + self.cal["tab_offset"][1], settle=0.7)
+        real = verify_launcher(self.cal, spot, self.threshold())[1]
+        if real is not None and ai_available():
+            # its picture may be on the wrong weapon: the name decides
+            try:
+                real = self._ai_recheck(pos, real) or real
+            except Exception:
+                pass
+        if real is None or not self.running or not focused():
+            self._ui(lambda: self.log(
+                "  couldn't go back - the next pick gets checked first"))
+            return
+        nx, ny = self.gl_nudge()
+        if self._pick_click(real[0] + nx, real[1] + ny, pos, None,
+                            lambda: verify_launcher(self.cal, real,
+                                                    self.threshold())[1]):
+            self._recheck_pick = self._picked(before, pos, real) == "other"
+
     def _pick(self, pos):
         gx = pos[0] + self.cal["gl_offset"][0]
         gy = pos[1] + self.cal["gl_offset"][1]
-        time.sleep(SETTLE)
+        self._pick_still(pos)
 
         if self._recheck_pick and ai_available():
             # the last pick left another weapon in your hands: the AI reads
@@ -12405,18 +13159,28 @@ class GlassMacro(ctk.CTk):
 
         nx, ny = self.gl_nudge()
         gx, gy = gx + nx, gy + ny
+        try:
+            before = grab_bgr().copy()
+        except Exception:
+            before = None
         if self.sw_shots.get():
-            self._snap(pos, gx, gy, "launcher")
+            self._snap(pos, gx, gy, "launcher", before)
         self._ui(lambda: self.log(
             f"  grenade launcher ({gx}, {gy})"
             + (f"  [nudged {nx:+d},{ny:+d}]" if (nx or ny) else "")))
         if not self.running or not focused():
             self._ui(lambda: self.log("  stopped - nothing clicked"))
             return False
-        if not click(gx, gy, settle=BETWEEN_CLICKS):
+        spot = (gx - nx, gy - ny)        # where its picture is
+        if not self._pick_click(
+                gx, gy, pos, None,
+                lambda: self.cal.get("_gl_tile") is not None and
+                verify_launcher(self.cal, spot, self.threshold())[1]):
             self._ui(lambda: self.log("  CURSOR WOULD NOT MOVE - nothing clicked"))
             return False
         n = self.randoms()
+        if n and self._picked(before, pos, spot) == "other":
+            self._pick_again(before, pos, spot)
         prev = None                      # where the last Random click went
         for i in range(n):
             if not self.running or not focused():
@@ -12428,13 +13192,15 @@ class GlassMacro(ctk.CTk):
             self._ui(lambda i=i, n=n, dy=dy: self.log(
                 f"  random {i + 1}/{n}" + (f"  (up {-dy}px)" if dy else "")))
             # a Random on the very spot the last one was (the 2nd) has no
-            # move to wait out. The last one keeps the full wait, so nothing
-            # about what happens after the picker closes changes
+            # move to wait out
             spot = (pos[0], pos[1] + dy)
-            last = i == n - 1
-            if not click(spot[0], spot[1],
-                         settle=BETWEEN_CLICKS if last else RANDOM_GAP,
-                         move_settle=0.03 if spot == prev else None):
+            if not self._pick_click(
+                    spot[0], spot[1], pos,
+                    0.03 if spot == prev else PICK_MOVE_SETTLE,
+                    # Random sits in the same place on every tab, so once
+                    # more is always right (the mouse on top of it hides it
+                    # from find_random)
+                    lambda: True):
                 self._ui(lambda: self.log("  cursor would not move"))
                 return False
             prev = spot
@@ -12480,7 +13246,11 @@ class GlassMacro(ctk.CTk):
         self.destroy()
 
 
-if __name__ == "__main__":
+def main():
+    """What the exe (run.py) and `python glassmacro.py` do."""
+    if len(sys.argv) >= 3 and sys.argv[1] == "--exe":
+        os.environ["GLASSMACRO_EXE"] = sys.argv[2]      # own_exe()
+        del sys.argv[1:3]
     if len(sys.argv) >= 5 and sys.argv[1] == "--finish-update":
         finish_update(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
@@ -12494,3 +13264,9 @@ if __name__ == "__main__":
         if claim_single_instance():
             rotate_log()
             GlassMacro().mainloop()
+            if _reopen:
+                sys.exit(REOPEN_CODE)
+
+
+if __name__ == "__main__":
+    main()

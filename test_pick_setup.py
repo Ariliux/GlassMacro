@@ -22,7 +22,7 @@ import tests_guard                                           # noqa: E402
 tests_guard.start()                     # never let a test window keep the keyboard
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import keyboard                                              # noqa: E402
+import fkeys as keyboard                                              # noqa: E402
 keyboard.add_hotkey = lambda *a, **k: None                   # never arm a real hotkey
 keyboard.remove_hotkey = lambda *a, **k: None
 import numpy as np                                           # noqa: E402
@@ -51,6 +51,8 @@ app.log = lambda m: logs.append(str(m)) or real_log(m)
 app._snap = lambda *a, **k: None          # no screenshots
 G.focused = lambda: True
 G.SETTLE = 0.0
+G.BETWEEN_CLICKS = 0.0                     # no menu to watch here
+G.menu_look = lambda pos: None
 
 # ---- 1. picking ---------------------------------------------------------------
 RANDOM = (637, 480)
@@ -65,7 +67,7 @@ calls = []
 timing = []                                # (spot, settle, move_settle) per click
 
 
-def fake_click(x, y, settle=0.0, move_settle=None):
+def fake_click(x, y, settle=0.0, move_settle=None, **_k):
     calls.append(("click", (x, y)))
     timing.append(((x, y), settle, move_settle))
     if (x, y) == TAB:
@@ -148,26 +150,22 @@ ok = pick("utility", MOVED, lookalike=(0.99, TRIPMINE), grid=(0.10, None))
 check(not ok and TRIPMINE not in clicks(),
       "even a perfect look-alike on another tab is never clicked")
 
-# ---- 1b. 1.3.0: faster Random clicks -------------------------------------------
+# ---- 1b. 1.3.3: no fixed waits after a click (test_fast_pick.py runs it for real) --
 ok = pick("weapons", SPOT)
-rnd = timing[1:]
-check(ok and timing[0][1] == G.BETWEEN_CLICKS and timing[0][2] is None,
-      "the launcher click keeps its full wait")
-check([t[1] for t in rnd] == [G.RANDOM_GAP, G.RANDOM_GAP, G.BETWEEN_CLICKS]
-      and G.RANDOM_GAP < G.BETWEEN_CLICKS,
-      f"Randoms 1-2 wait {G.RANDOM_GAP}s, the LAST keeps {G.BETWEEN_CLICKS}s "
-      f"(after-pick timing unchanged): {[t[1] for t in rnd]}")
-check([t[2] for t in rnd] == [None, 0.03, None],
-      f"only the 2nd (same spot) skips the move pause; the 1st (from the "
-      f"launcher) and the 3rd (20 px up) keep it: {[t[2] for t in rnd]}")
+check(ok and all(t[1] == 0.0 for t in timing),
+      "a click itself waits for nothing afterwards: the pick watches the menu")
+check(timing[0][2] is None,
+      "the launcher click keeps the full pause for Roblox to see the mouse")
+check([t[2] for t in timing[1:]] == [G.PICK_MOVE_SETTLE, 0.03, G.PICK_MOVE_SETTLE],
+      f"only the 2nd Random (same spot) skips the move pause: "
+      f"{[t[2] for t in timing[1:]]}")
 app.cal["nudge3"] = 0
 ok = pick("weapons", SPOT)
-check(ok and [t[2] for t in timing[1:]] == [None, 0.03, 0.03],
+check(ok and [t[2] for t in timing[1:]] == [G.PICK_MOVE_SETTLE, 0.03, 0.03],
       "nudge3 = 0: the 3rd Random is on the same spot too, so it skips it as well")
 app.cal["nudge3"], app.cal["randoms"] = 20, 4
 ok = pick("weapons", SPOT)
-check(ok and [t[2] for t in timing[1:]] == [None, 0.03, None, None]
-      and [t[1] for t in timing[1:]][-1] == G.BETWEEN_CLICKS,
+check(ok and len(timing) == 5 and timing[-1][2] == G.PICK_MOVE_SETTLE,
       "4 Randoms: the 4th moves back down from the nudged 3rd, so it keeps the pause")
 app.cal["randoms"] = 3
 

@@ -5,8 +5,10 @@
 1. Its name and version (Properties > Details) match APP_VER in glassmacro.py.
 2. It really opens: the exe is started on its own hidden desktop with an empty
    settings folder, has to show the GlassMacro window and keep running for
-   10 seconds, and is then closed. Nothing shows on your screen, and your own
-   GlassMacro settings are never touched. Start is never pressed.
+   10 seconds. Nothing shows on your screen, and your own GlassMacro settings
+   are never touched. Start is never pressed.
+3. It really closes: its window is closed like people do, and the exe has to
+   end by itself (the one people download waits for the app it unpacked).
 """
 import ctypes
 import os
@@ -20,7 +22,7 @@ from ctypes import wintypes as w
 import pefile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OPEN_WITHIN, STAY_OPEN = 90, 10
+OPEN_WITHIN, STAY_OPEN, CLOSE_WITHIN = 90, 10, 40
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 u32 = ctypes.WinDLL("user32", use_last_error=True)
 
@@ -47,6 +49,8 @@ u32.CreateDesktopW.argtypes = [w.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p,
 u32.CloseDesktop.argtypes = [w.HANDLE]
 u32.EnumDesktopWindows.argtypes = [w.HANDLE, ENUM, w.LPARAM]
 u32.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+u32.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+u32.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 u32.IsWindowVisible.argtypes = [w.HWND]
 k32.CreateJobObjectW.restype = w.HANDLE
 k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, w.LPCWSTR]
@@ -75,7 +79,7 @@ def details(exe):
     for info in getattr(pe, "FileInfo", None) or []:
         for part in info:
             for table in getattr(part, "StringTable", None) or []:
-                out.update({k.decode("utf-8", "replace"): v.decode("utf-8", "replace")
+                out.update({k.decode("utf-8", "replace"): v.decode("utf-8", "replace").strip()
                             for k, v in table.entries.items()})
     pe.close()
     return out
@@ -91,6 +95,23 @@ def titles(desk):
             u32.GetWindowTextW(hwnd, buf, 300)
             if buf.value:
                 found.append(buf.value)
+        return True
+
+    u32.EnumDesktopWindows(desk, ENUM(one), 0)
+    return found
+
+
+def app_windows(desk):
+    """GlassMacro's own window - not the small "Getting ready" one."""
+    found = []
+
+    def one(hwnd, _):
+        kind, title = (ctypes.create_unicode_buffer(300) for _i in range(2))
+        u32.GetClassNameW(hwnd, kind, 300)
+        u32.GetWindowTextW(hwnd, title, 300)
+        if (kind.value, title.value) == ("TkTopLevel", "GlassMacro") \
+                and u32.IsWindowVisible(hwnd):
+            found.append(hwnd)
         return True
 
     u32.EnumDesktopWindows(desk, ENUM(one), 0)
@@ -140,11 +161,16 @@ def check_opens(exe):
                 fail(f"it opened with an error window: {bad}")
             if ended:
                 fail(f"it closed by itself after {time.time() - t0:.0f} s")
-            if opened is None and "GlassMacro" in now:
+            if opened is None and app_windows(desk):
                 opened = time.time()
                 print(f"PASS  its window opened after {opened - t0:.1f} s", flush=True)
             if opened and time.time() - opened > STAY_OPEN:
                 print(f"PASS  still running {STAY_OPEN} s later (windows: {now})", flush=True)
+                for hwnd in app_windows(desk):
+                    u32.PostMessageW(hwnd, 0x0010, 0, 0)            # WM_CLOSE
+                if k32.WaitForSingleObject(pi.hProcess, CLOSE_WITHIN * 1000):
+                    fail(f"it didn't end within {CLOSE_WITHIN} s of closing it")
+                print("PASS  it closes by itself", flush=True)
                 return
             if opened is None and time.time() - t0 > OPEN_WITHIN:
                 fail(f"no GlassMacro window after {OPEN_WITHIN} s (windows: {now})")

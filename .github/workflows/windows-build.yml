@@ -54,10 +54,23 @@ jobs:
           PYINSTALLER_COMPILE_BOOTLOADER: "1"
         run: python -m pip install --no-binary pyinstaller -r requirements.txt -c windows/constraints.txt
 
-      - name: Build GlassMacro.exe
+      - name: Build the app
         run: python -m PyInstaller --noconfirm --clean windows/GlassMacro.spec
 
-      - name: Check it (version, and that it opens)
+      - name: What's inside it
+        run: python -m PyInstaller.utils.cliutils.archive_viewer -l dist/GlassMacro/GlassMacro.exe
+
+      # The one file people download: it unpacks the app the first time and
+      # runs it (windows/GlassMacro.iss).
+      - name: Make the one GlassMacro.exe
+        shell: pwsh
+        run: |
+          choco install innosetup --version=6.7.3 --allow-downgrade -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp windows\GlassMacro.iss
+          exit $LASTEXITCODE
+
+      - name: Check it (version, that it opens, and that it closes)
         run: python windows/check_exe.py dist/GlassMacro.exe
 
       - name: Its fingerprint

@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import tests_guard                                           # noqa: E402
 tests_guard.start()
-import keyboard                                              # noqa: E402
+import fkeys as keyboard                                              # noqa: E402
 keyboard.add_hotkey = lambda *a, **k: None
 import numpy as np                                           # noqa: E402
 from PIL import Image, ImageDraw, ImageFont                  # noqa: E402
@@ -223,7 +223,7 @@ def has_button():
     return (1052.0, 626.0) if img is not None and img is not BAN else None
 
 
-def fake_click(x, y, settle=0.0, move_settle=None):
+def fake_click(x, y, settle=0.0, move_settle=None, **_k):
     DID.append(("click", Clock.now))
     if not isinstance(SCREEN["after_click"], str):
         SCREEN["img"] = SCREEN["after_click"]

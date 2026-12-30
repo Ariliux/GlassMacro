@@ -7,6 +7,7 @@ Sandboxed: LOCALAPPDATA points at a temp folder before import, the global
 keyboard hook is faked, and every key press the chat would make goes to a
 list instead of Windows. The restart is a fake Popen - no copy is started.
 """
+import ctypes
 import os
 import re
 import sys
@@ -18,7 +19,7 @@ import tests_guard                                           # noqa: E402
 tests_guard.start()                     # never let a test window keep the keyboard
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import keyboard                                              # noqa: E402
+import fkeys as keyboard                                              # noqa: E402
 keyboard.add_hotkey = lambda *a, **k: None                   # never arm a key
 keyboard.remove_hotkey = lambda *a, **k: None
 import glassmacro as G                                       # noqa: E402
@@ -280,7 +281,7 @@ G.send_chat = real_send
 # ---- the run is wired up -------------------------------------------------------
 src = open(os.path.join(HERE, "glassmacro.py"), encoding="utf-8").read()
 worker = src[src.index("    def _run_worker(self):"):
-             src.index("    def _snap(self, pos, gx, gy, tag):")]
+             src.index("    def _snap(self, pos, gx, gy, tag, img=None):")]
 check(worker.index('self._chat("start", wlog)') < worker.index("if at_hub():"),
       "the start message goes out right after the start, before joining")
 check(worker.count("self._chat_after_join = True") == 1
@@ -312,6 +313,40 @@ G.restart_self(77, popen=lambda c, **k: calls.append((c, k)))
 check(calls and calls[0][0][-1] == "77"
       and calls[0][1]["env"].get("PYINSTALLER_RESET_ENVIRONMENT") == "1",
       "the new copy is its own one-file app, not a child of this one")
+# 1.3.3: main() closes with REOPEN_CODE after Restart now; GlassMacro.exe opens it again
+iss = open(os.path.join(HERE, "windows", "GlassMacro.iss"), encoding="utf-8-sig").read()
+check(f"ReopenCode = {G.REOPEN_CODE};" in iss
+      and G.SINGLE_INSTANCE_MUTEX in iss,
+      "GlassMacro.exe and the app agree on the reopen code and the lock")
+real_main = (G.claim_single_instance, G.rotate_log, G.GlassMacro, sys.argv)
+
+
+class Closed:
+    def mainloop(self):
+        G._reopen = again
+
+
+ended = []
+for again in (False, True):
+    G._reopen = False
+    G.claim_single_instance = lambda: True
+    G.rotate_log = lambda: None
+    G.GlassMacro = Closed
+    sys.argv = ["GlassMacro.exe", "--exe", "C:\\x\\GlassMacro.exe"]
+    try:
+        G.main()
+        ended.append(0)
+    except SystemExit as e:
+        ended.append(e.code)
+check(ended == [0, G.REOPEN_CODE]
+      and os.environ.pop("GLASSMACRO_EXE") == "C:\\x\\GlassMacro.exe",
+      f"closing is 0, Restart now is the reopen code ({ended})")
+G.claim_single_instance, G.rotate_log, G.GlassMacro, sys.argv = real_main
+G._reopen = False
+app.update_idletasks()
+check(G.pin_to_own_exe(ctypes.windll.user32.GetParent(app.winfo_id()),
+                       "C:\\x\\GlassMacro.exe"),
+      "Windows takes the taskbar pin that opens people's own GlassMacro.exe")
 started, closed = [], []
 G.restart_self = lambda pid, popen=None: started.append(pid)
 app._close = lambda: closed.append(1)

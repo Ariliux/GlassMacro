@@ -5,7 +5,7 @@
 <h1 align="center">GlassMacro</h1>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="https://img.shields.io/badge/release-v1.3.2-blue" alt="release"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/release-v1.3.3-blue" alt="release"></a>
   <a href="../../releases"><img src="https://img.shields.io/github/downloads/Ariliux/GlassMacro/total?label=downloads&color=blue" alt="downloads"></a>
   <a href="https://discord.gg/BPVF43sKrW"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2FBPVF43sKrW%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&suffix=%20members&label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Discord"></a>
 </p>
@@ -40,9 +40,8 @@ It got me the wrap, and I left it running for 10+ hours straight with no issues 
 - **Picks your loadout.** Every time the weapon picker opens, it goes **Grenade Launcher**,
   then **Random** for the other 3 slots. Its AI reads the weapon picker by itself, so
   there's nothing to set up.
-- **Checks every pick.** A few seconds after a pick, it reads the weapon in your hands. Not
-  the Grenade Launcher? It presses 1, and if that doesn't fix it, the AI reads the next
-  weapon picker and fixes where it clicks.
+- **Checks every pick.** Right after it clicks the Grenade Launcher, it looks at the picture
+  in your loadout to see if it really got it. Wrong weapon? It goes back and picks again.
 - **Keeps playing.** Between rounds it jumps and fires, so it respawns by itself and skips
   the end screens.
 - **Gets back into games on its own:**
@@ -82,11 +81,10 @@ It got me the wrap, and I left it running for 10+ hours straight with no issues 
 
 ## Installing it
 
-1. Go to **[Releases](../../releases/latest)** and download **`GlassMacro.exe`**.
+1. Download **[GlassMacro.exe](../../releases/latest/download/GlassMacro.exe)**.
    Only get it from here, not from random re-uploads.
-2. Put it wherever you like (Downloads, Desktop, a folder of your own) and double-click it.
-   That's the whole app, one file. (The `GlassMacro-v….zip` next to it is the update
-   package the app installs itself from. It has the same app inside.)
+2. Put it wherever you want, like your desktop, and open it. That's it: nothing gets
+   installed.
 
 Windows will probably warn you the first time. That's normal, and the section
 [If Windows or your antivirus warns you](#if-windows-or-your-antivirus-warns-you)
@@ -202,22 +200,24 @@ way around it is turning Smart App Control off, which makes your PC less protect
 totally your call, and it's fine to skip GlassMacro instead. (Smart App Control can't make
 an exception for just one app, so it's all or nothing.)
 
-**Microsoft Defender deletes GlassMacro 1.3.2.** Since December 26, 2026, Defender detects it
-as `Trojan:Python/Multiverze!rfn`, and some other antivirus apps flag it too. I sent it to
-Microsoft and they kept the detection. I think they got it wrong, so I sent them an appeal.
-I'll update this when they answer.
+**Microsoft Defender deletes GlassMacro 1.3.2, so use 1.3.3 or newer.** Since December 26,
+2026, Defender detects 1.3.2 as `Trojan:Python/Multiverze!rfn`, and some other antivirus apps
+flag it too. Microsoft kept that detection. I think they got it wrong, so I sent them an appeal.
+
+1.3.3 is built in a different way, and I sent it to Microsoft before releasing it. Their answer
+on December 30, 2026: "Our scanners show no positive detection". Other antivirus apps can
+still flag it, because it isn't signed.
 
 GlassMacro takes pictures of your screen, uses hotkeys, and can send Discord alerts. Malware
 does things like that too, so that's probably why it gets flagged. It doesn't read your
 passwords or browser data, and your pictures stay on your PC.
 
 You don't have to just trust me. The whole code is in this repo, so you can read it or
-[build it yourself](#building-it-yourself). And if you'd rather wait until Microsoft answers,
-that's totally fine.
+[build it yourself](#building-it-yourself). And if you'd rather not run it, that's totally fine.
 
-**If your antivirus removes it**: don't restore it, and don't turn your antivirus off. If it
-shows a different name than the one above, open an [issue](../../issues) and tell me the
-exact name.
+**If your antivirus removes it**: don't restore it, and don't turn your antivirus off. Open an
+[issue](../../issues) and tell me your GlassMacro version, which antivirus it is and the exact
+name it shows.
 
 **Please never** turn off Defender or real-time protection, or add exclusions for whole
 folders like Downloads, just to get a program running. GlassMacro doesn't need that, and
@@ -259,7 +259,7 @@ nothing you download ever should.
 | It typed something in chat | That's the message after a disconnect. Change it or turn it off on the **Misc** page. |
 | It stopped and says it won't rejoin | Roblox's message wasn't clearly a lost connection, so it may be a kick or a ban. The **Log** page has the message. |
 | It restarted Roblox by itself | It does that when Roblox froze, disconnected, or a match froze and never started, at most 3 times an hour. Turn off **Reconnect automatically** in **Settings** if you don't want it. |
-| An update didn't install | It opens the download page instead. Download `GlassMacro.exe` and put it where the old one was. Your setup and stats stay. |
+| An update didn't install | It opens the download page instead. Download `GlassMacro.exe` there and open it. Your setup and stats stay. |
 
 ## Found a bug?
 
@@ -275,13 +275,33 @@ If you'd rather build it from the code, you need Python 3.14 on Windows:
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
-.\.venv\Scripts\pyinstaller --noconfirm --clean --onefile --windowed --noupx --name GlassMacro `
-  --icon glassmacro.ico --add-data "glassmacro.ico;." --version-file version_info.txt glassmacro.py
+.\.venv\Scripts\pyinstaller --noconfirm --clean windows/GlassMacro.spec
 ```
 
-The app ends up as `dist\GlassMacro.exe`. `python make_icon.py` redraws the icon.
+The app ends up in `dist\GlassMacro`, and you can run it from there. To make the one
+`GlassMacro.exe` people download out of it, open `windows\GlassMacro.iss` in
+[Inno Setup](https://jrsoftware.org/isinfo.php) and press Compile. That exe unpacks the app
+into `%LOCALAPPDATA%\GlassMacro\app` the first time you open it.
+`python make_icon.py` redraws the icon.
 `python test_detectors.py` checks the screen detection against real screenshots, which you
 need to provide yourself because they aren't in the repo.
+
+## Privacy
+
+GlassMacro doesn't collect anything about you. It only contacts GitHub to check for updates
+(you can turn that off in About) and, if you set them up yourself, Discord for your own
+alerts. It won't transfer any other information to other networked systems. The full list is
+in [Good to know](#good-to-know).
+
+## Code signing policy
+
+GlassMacro isn't signed yet. The plan is to apply for free code signing provided by
+[SignPath.io](https://signpath.io), certificate by
+[SignPath Foundation](https://signpath.org). Signed versions will be built by GitHub from the
+code in this repo, and I approve every one of them myself.
+
+- Committer and reviewer: [Ariliux](https://github.com/Ariliux)
+- Approver: [Ariliux](https://github.com/Ariliux)
 
 ## My other macros
 

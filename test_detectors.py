@@ -48,6 +48,7 @@ for path in files:
     name = os.path.basename(path)
     img = Image.open(path).convert("RGB")
     G.ImageGrab.grab = lambda img=img: img
+    G._join_read["at"] = 0.0        # a new screen: read its words afresh
     fired = [k for k, fn in DETECTORS.items() if fn() is not None]
     want = expected(name)
     ok = fired == ([want] if want else [])

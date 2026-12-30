@@ -22,7 +22,7 @@ import tests_guard                                           # noqa: E402
 tests_guard.start()                     # never let a test window keep the keyboard
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import keyboard                                              # noqa: E402
+import fkeys as keyboard                                              # noqa: E402
 keyboard.add_hotkey = lambda *a, **k: None                   # never arm a key
 keyboard.remove_hotkey = lambda *a, **k: None
 import cv2                                                   # noqa: E402
@@ -97,7 +97,7 @@ G.time = FakeTime()
 CLICKS, LOOPS = [], {"n": 0, "limit": 400}
 
 
-def fake_click(x, y, settle=0.0, move_settle=None):
+def fake_click(x, y, settle=0.0, move_settle=None, **_k):
     CLICKS.append((int(x), int(y)))
     return True
 
@@ -115,6 +115,7 @@ G.focused = lambda: True
 G.at_hub = lambda: False
 G.find_reconnect = lambda: None
 G.read_notice = lambda *a, **k: None     # (test_ban_safety.py checks this)
+REAL_JOIN = G.find_join_button
 G.find_join_button = lambda: None
 G.bring_roblox_front = lambda: False
 
@@ -192,7 +193,7 @@ app._show_cal()
 n_rand = app.randoms()
 
 
-def stop_when_picked(x, y, settle=0.0, move_settle=None):
+def stop_when_picked(x, y, settle=0.0, move_settle=None, **_k):
     fake_click(x, y, settle)
     if len([c for c in CLICKS if c != "fire"]) >= 1 + n_rand:
         app.running = False
@@ -394,7 +395,7 @@ JOINSPEC = cv2.imread(os.path.join(HERE, "test_screens", "join_spectate_1.webp")
 after_click = [MENU, JOINSPEC, PIC]
 
 
-def menu_click(x, y, settle=0.0, move_settle=None):
+def menu_click(x, y, settle=0.0, move_settle=None, **_k):
     CLICKS.append((int(x), int(y)))
     if after_click:
         SCREEN["img"] = after_click.pop(0)
@@ -459,9 +460,9 @@ reads = {"n": 0}
 
 
 def slow_teleport(bgr=None):
-    reads["n"] += 1
     r = real_after(bgr)
-    if reads["n"] == 2:
+    if logged("still teleporting"):
+        reads["n"] += 1
         SCREEN["img"] = PIC               # it loads during the extra wait
     return r
 
@@ -477,7 +478,7 @@ joined = app.rejoin_ffa(app.log)
 app.running = False
 G.scroll_down_for = real_scroll
 G.read_after_ffa = real_after
-check(joined and len(CLICKS) == 2 and reads["n"] == 2
+check(joined and len(CLICKS) == 2 and reads["n"] >= 1
       and logged("still teleporting - waiting a bit longer")
       and not logged("join did not take"),
       f"a slow teleport: it waits longer instead of walking the menu again "
@@ -497,7 +498,7 @@ def spect_join():
     return SPOT if SCREEN["img"] is JOINSPEC else None
 
 
-def spect_click(x, y, settle=0.0, move_settle=None):
+def spect_click(x, y, settle=0.0, move_settle=None, **_k):
     if off((x, y), SPOT) <= 15:
         js["joins"].append(G.time.time())
         if js["pic_at"] is None:
@@ -544,13 +545,77 @@ check(G.read_after_ffa(HUB) is None and G.read_after_ffa(LIST) is None
       and G.read_after_ffa(PIC) is None,
       "the hub, the list and the picker are neither teleport nor spectate")
 
+# ---- a real run, 2026-12-28: spectate in front of a pink wall ----------------
+# The Join button slid 32px up under the click, and by colour the macro was
+# blind to it for the next 20 s. Then it walked the menu in spectate and hit
+# the red Leave button. The real finder and the real reader run here.
+SHOTS = os.path.join(HERE, "test_screens")
+PINK = cv2.imread(os.path.join(SHOTS, "join_pinkwall_1.png"))   # button at 758
+UP = cv2.imread(os.path.join(SHOTS, "join_pinkwall_2.png"))     # ...at 726
+RED = cv2.imread(os.path.join(SHOTS, "join_redwall.png"))       # ...at 726
+LEAVE = (960, 740)
+
+
+def real_join_run(start, screens, slide=False):
+    """rejoin_ffa from one screen. Pressing the button where it really is
+    opens the picker; slide: it moves up just as the first click lands."""
+    st = {"slide": slide, "hits": 0}
+
+    def press(x, y, settle=0.0, move_settle=None, **_k):
+        CLICKS.append((int(x), int(y)))
+        if screens:
+            SCREEN["img"] = screens.pop(0)
+        elif st["slide"]:
+            st["slide"] = False
+            SCREEN["img"] = UP            # gone from under the mouse
+        elif off((x, y), (1127, 758 if SCREEN["img"] is PINK else 726)) <= 24:
+            st["hits"] += 1
+            SCREEN["img"] = PIC
+        return True
+
+    G.click = press
+    # the wheel does nothing in spectate
+    G.scroll_down_for = lambda *a, **k: (
+        SCREEN["img"] is MENU and SCREEN.__setitem__("img", LIST))
+    G._join_read["at"] = 0.0
+    SCREEN["img"] = start
+    CLICKS.clear()
+    LOGS.clear()
+    LOOPS["n"] = 0
+    t0 = G.time.time()
+    app.running = True
+    r = app.rejoin_ffa(app.log)
+    app.running = False
+    G.click, G.scroll_down_for = real_click, real_scroll
+    return r, st["hits"], G.time.time() - t0
+
+
+G.find_join_button = REAL_JOIN
+ok, hits, took = real_join_run(HUB, [MENU, PINK])
+check(ok and hits == 1 and len(CLICKS) == 3,
+      f"spectate on a pink wall: the AI reads Join and presses it "
+      f"({CLICKS}, {took:.0f}s)")
+ok, hits, took = real_join_run(HUB, [MENU, PINK], slide=True)
+check(ok and hits == 1 and len(CLICKS) == 4 and took < 20
+      and logged("the button moved - clicking Join this game again"),
+      f"the button slides away under the click: it clicks again right away "
+      f"({CLICKS[2:]}, {took:.0f}s)")
+ok, hits, took = real_join_run(RED, [])
+check(ok and hits == 1 and logged("already in spectate")
+      and not logged("clicking Play") and len(CLICKS) == 1,
+      f"started in spectate: it presses Join, no menu clicks ({CLICKS})")
+ok, hits, took = real_join_run(HUB, [RED])
+check(ok and not [c for c in CLICKS if off(c, LEAVE) <= 40],
+      f"Play leads to spectate: never clicks the red Leave button ({CLICKS})")
+G.find_join_button = lambda: None
+
 # ---- Stop (F2) during the join stops the clicks at once ----------------------
 # (it used to finish the join: ~10 s of clicking after the log said stopped)
 after_click[:] = [MENU, SPEC, PIC]
 asked = []
 
 
-def stop_mid_scroll(x, y, secs, stop=None):
+def stop_mid_scroll(x, y, secs, stop=None, **k):
     SCREEN["img"] = LIST
     app.running = False                   # F2 while the list scrolls
     asked.append(stop is not None and stop())
@@ -585,7 +650,7 @@ screens = [MENU, JOINSPEC, PIC]           # after Play, Free For All, Play
 MOVES = []
 
 
-def first_run_click(x, y, settle=0.0, move_settle=None):
+def first_run_click(x, y, settle=0.0, move_settle=None, **_k):
     CLICKS.append((int(x), int(y)))
     if screens:
         SCREEN["img"] = screens.pop(0)
