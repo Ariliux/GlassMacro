@@ -100,12 +100,40 @@ def words(gray, level=1):
 
 WANT = ["Random"] + P.NAMES
 clean = lambda w: "".join(c for c in w.lower() if c.isalpha())
-for area, pic in (("whole", full), ("grid", full[380:1000, 560:1400])):
-    for how in ("plain", "inverted", "blurred"):
-        for k in (1, 1.25, 1.5, 1.75, 2, 2.5, 3):
-            g = cv2.resize(pic, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
-            g = 255 - g if how == "inverted" else cv2.GaussianBlur(g, (0, 0), 0.6 * k) if how == "blurred" else g
-            got, secs = words(g)
+bgr = cv2.cvtColor(np.array(game.picture()), cv2.COLOR_RGB2BGR)
+
+
+def white_text(img, lim):                       # the same as GlassMacro's
+    b, g, r = (c.astype(np.int16) for c in cv2.split(img))
+    lo, hi = np.minimum(np.minimum(b, g), r), np.maximum(np.maximum(b, g), r)
+    return 255 - ((lo > lim) & (hi - lo < 60)).astype(np.uint8) * 255
+
+
+def soften(big, s):
+    return cv2.GaussianBlur(big, (0, 0), s)
+
+
+def again(big, k, s=0):
+    out = cv2.resize(big, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+    return soften(out, s) if s else out
+
+
+WAYS = {"as it is": lambda b: b, "soft 1": lambda b: soften(b, 1), "soft 2": lambda b: soften(b, 2),
+        "soft 3": lambda b: soften(b, 3), "x0.5": lambda b: again(b, .5), "x0.6": lambda b: again(b, .6),
+        "x0.75": lambda b: again(b, .75), "x0.85": lambda b: again(b, .85), "x1.25": lambda b: again(b, 1.25),
+        "x1.5": lambda b: again(b, 1.5), "x1.5 soft 2": lambda b: again(b, 1.5, 2), "turned": lambda b: 255 - b,
+        "turned soft 1": lambda b: 255 - soften(b, 1), "turned x0.75": lambda b: 255 - again(b, .75)}
+found = {}
+for where, img in (("1080p", bgr), ("air", cv2.resize(bgr, (2880, 1620), interpolation=cv2.INTER_LINEAR))):
+    up = 2160 / 1080 if where == "1080p" else 2160 / 1800
+    for lim in (170, 140):
+        big = cv2.resize(white_text(img, lim), None, fx=up, fy=up, interpolation=cv2.INTER_CUBIC)
+        for how, do in WAYS.items():
+            got, secs = words(do(big))
             all_ = clean("".join(got))
-            missing = [w for w in WANT if clean(w) not in all_]
-            print(f"{area:5} {how:8} x{k:<4} {secs:.2f}s found {len(WANT) - len(missing)}/{len(WANT)}, missing {missing}", flush=True)
+            miss = [w for w in WANT if clean(w) not in all_]
+            found.setdefault(how, []).append(len(WANT) - len(miss))
+            print(f"game {where:5} lim {lim} {how:14} {secs:.2f}s found {len(WANT) - len(miss)}/16 "
+                  f"{'NO RANDOM ' if 'Random' in miss else ''}{'NO LAUNCHER' if 'Grenade Launcher' in miss else ''}", flush=True)
+for how, n in sorted(found.items(), key=lambda t: -sum(t[1])):
+    print(f"game total {how:14} {sum(n)} of {16 * len(n)}")
