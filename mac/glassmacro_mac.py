@@ -411,6 +411,30 @@ class MacBackend:
             except OSError:
                 pass
 
+    def grab_part(self, x, y, w, h):
+        """A small piece of the 1080-tall picture, grey, and where it really
+        starts: (picture, x, y). Much quicker than the whole Retina screen."""
+        import cv2
+        import numpy as np
+        from fractions import Fraction
+        Q = self.Q
+        tall = self.points()[1]
+        k = tall / 1080.0                         # points per pixel of the 1080-tall picture
+        d = Fraction(1080, int(tall)).denominator
+        d = d if d <= 40 else 1                   # start where both grids meet: no half pixels
+        x0, y0 = int(x * k // d) * d, int(y * k // d) * d
+        x1, y1 = int(-(-(x + w) * k // d)) * d, int(-(-(y + h) * k // d)) * d
+        img = Q.CGDisplayCreateImageForRect(Q.CGMainDisplayID(), Q.CGRectMake(x0, y0, x1 - x0, y1 - y0))
+        if img is None:
+            raise RuntimeError("CGDisplayCreateImageForRect gave nothing")
+        pw, ph, bpr = Q.CGImageGetWidth(img), Q.CGImageGetHeight(img), Q.CGImageGetBytesPerRow(img)
+        data = bytes(Q.CGDataProviderCopyData(Q.CGImageGetDataProvider(img)))
+        pic = np.frombuffer(data, np.uint8)[:ph * bpr].reshape(ph, bpr)[:, :pw * 4].reshape(ph, pw, 4)
+        size = (max(1, round((x1 - x0) / k)), max(1, round((y1 - y0) / k)))
+        if size != (pw, ph):
+            pic = cv2.resize(pic, size, interpolation=cv2.INTER_AREA if ph > size[1] else cv2.INTER_LINEAR)
+        return cv2.cvtColor(pic, cv2.COLOR_BGRA2GRAY), round(x0 / k), round(y0 / k)
+
     def _sized(self, pic):
         want = self.pixels()
         if pic.size != want:
@@ -482,7 +506,7 @@ class MacBackend:
     def vision_languages(self):
         import Vision
         req = Vision.VNRecognizeTextRequest.alloc().init()
-        req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        req.setRecognitionLevel_(self._levels()[self.read_way])
         try:
             langs, _err = req.supportedRecognitionLanguagesAndReturnError_(None)
             return [str(x) for x in (langs or [])]
@@ -497,23 +521,48 @@ class MacBackend:
         except Exception:
             return ["en-US"]
 
+    # Apple has two readers. On GitHub's macOS 27 the accurate one fails on
+    # every picture and the fast one works, so: accurate, and fast when it fails.
+    read_way, read_fails = "accurate", 0
+
+    @staticmethod
+    def _levels():
+        import Vision
+        return {"accurate": Vision.VNRequestTextRecognitionLevelAccurate,
+                "fast": Vision.VNRequestTextRecognitionLevelFast}
+
+    def _read(self, data, lang, way):
+        """(it worked, what it found, the error)"""
+        import Vision
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
+        req = Vision.VNRecognizeTextRequest.alloc().init()
+        req.setRecognitionLevel_(self._levels()[way])
+        req.setUsesLanguageCorrection_(False)
+        req.setRecognitionLanguages_([lang])
+        ok, err = handler.performRequests_error_([req], None)
+        return bool(ok), list(req.results() or []), err
+
     def read_words(self, gray, lang="en-US"):
         """[(text, x, y, w, h, line)] like Windows' reader, from a greyscale numpy picture."""
-        import Vision
         from Foundation import NSData
         import cv2
         h, w = gray.shape[:2]
         ok, png = cv2.imencode(".png", gray)
         raw = png.tobytes()
         data = NSData.dataWithBytes_length_(raw, len(raw))
-        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
-        req = Vision.VNRecognizeTextRequest.alloc().init()
-        req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-        req.setUsesLanguageCorrection_(False)
-        req.setRecognitionLanguages_([lang])
-        handler.performRequests_error_([req], None)
+        ok, found, err = self._read(data, lang, self.read_way)
+        if not ok and self.read_way == "accurate":
+            mlog(f"Apple's accurate reader failed ({err}): using the fast one", once="fastread")
+            self.read_fails += 1
+            if self.read_fails >= 3:                 # not just once: stop trying it
+                self.read_way = "fast"
+            ok, found, err = self._read(data, lang, "fast")
+        elif ok:
+            self.read_fails = 0
+        if not ok:
+            mlog(f"Apple's reader failed ({lang}): {err}", once=f"noread{lang}")
         lines = []
-        for obs in (req.results() or []):
+        for obs in found:
             cands = obs.topCandidates_(1)
             if not cands:
                 continue
@@ -1449,7 +1498,17 @@ def patch(gm):
             th, tw = seen["tile"].shape[:2]
             ax, ay = seen["cal"]["anchor_offset"]
             x, y = int(seen["pos"][0] - ax), int(seen["pos"][1] - ay)
-            part = gm.grab_gray()[max(0, y - 40):y + th + 40, max(0, x - 40):x + tw + 40]
+            part = None
+            if hasattr(B, "grab_part") and not seen.get("slow"):             # only that spot: the picker has less time to open
+                try:
+                    t = time.time()
+                    part = B.grab_part(max(0, x - 20), max(0, y - 20), tw + 40, th + 40)[0]
+                    mlog(f"the look before a shot takes {(time.time() - t) * 1000:.0f} ms", once="partlook")
+                except Exception:
+                    seen["slow"] = True             # said once, then the whole screen like before
+                    mlog_exc("a quick look at one spot")
+            if part is None:
+                part = gm.grab_gray()[max(0, y - 40):y + th + 40, max(0, x - 40):x + tw + 40]
             if part.shape[0] < th or part.shape[1] < tw:
                 return False
             return _find(seen["cal"], seen["tile"], seen["threshold"], part)[1] is not None
@@ -1631,6 +1690,15 @@ def self_check(gm):
         mlog(f"grab_bgr: {shot.shape[1]}x{shot.shape[0]}, average brightness {float(shot.mean()):.0f} "
              "(near 0 = black = Screen Recording is blocked)")
         save_shot(shot[:, :, ::-1], "start")
+        if hasattr(B, "grab_part"):
+            try:
+                part, px, py = B.grab_part(600, 440, 160, 160)
+                whole = gm.grab_gray()[py:py + part.shape[0], px:px + part.shape[1]]
+                off = abs(part.astype(int) - whole.astype(int)).mean() if part.shape == whole.shape else "wrong size"
+                mlog(f"a quick look at one spot: {part.shape[1]}x{part.shape[0]} at ({px}, {py}), "
+                     f"difference to the whole picture {off} (should be under 5)")
+            except Exception:
+                mlog_exc("the quick look")
         t = time.time()
         import numpy as np
         from PIL import Image, ImageDraw
@@ -1640,6 +1708,14 @@ def self_check(gm):
         words = gm.ocr_words(np.array(pic))
         mlog(f"AI test read ({time.time() - t:.2f}s): {[w[0] for w in words]} "
              "(should say Random Launcher 1234)")
+        if getattr(B, "read_way", "") == "accurate" and "Launcher" not in [w[0] for w in words]:
+            B.read_way = "fast"
+            words = gm.ocr_words(np.array(pic))
+            mlog(f"AI test read, fast: {[w[0] for w in words]}")
+            if "Launcher" not in [w[0] for w in words]:
+                B.read_way = "accurate"
+        mlog(f"AI: Apple's {getattr(B, 'read_way', 'pretend')} reader"
+             + (f", the accurate one failed {B.read_fails}x" if getattr(B, "read_fails", 0) else ""))
         words = gm.ocr_words(gm.grab_gray())
         mlog(f"AI read of the screen: {len(words)} words: {' '.join(w[0] for w in words)[:300]}")
     except Exception:

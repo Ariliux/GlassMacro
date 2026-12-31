@@ -52,6 +52,35 @@ M.self_check(gm)
 check(seen == [("input",)], "everything allowed: no questions", seen)
 M.QUIET = True
 
+# --- Apple's accurate reader fails (GitHub's macOS 27): the fast one takes over
+foundation = sys.modules.get("Foundation")
+sys.modules["Foundation"] = types.SimpleNamespace(NSData=types.SimpleNamespace(
+    dataWithBytes_length_=lambda raw, n: raw))
+box = types.SimpleNamespace(origin=types.SimpleNamespace(x=0.1, y=0.5), size=types.SimpleNamespace(width=0.4, height=0.1))
+word = types.SimpleNamespace(boundingBox=lambda: box, topCandidates_=lambda n: [types.SimpleNamespace(
+    string=lambda: "Random", boundingBoxForRange_error_=lambda r, e: (None, None))])
+real, asked_ways = M.MacBackend.__new__(M.MacBackend), []
+
+
+def pretend_read(data, lang, way, broken=("accurate",)):
+    asked_ways.append(way)
+    return (False, [], "no") if way in broken else (True, [word], None)
+
+
+real._read = pretend_read
+pic = gm.np.zeros((100, 200), gm.np.uint8)
+got = [real.read_words(pic) for _ in range(4)]
+check(all(g and g[0][:3] == ("Random", 20, 40) for g in got), "accurate reader broken: every read still works", got)
+check(asked_ways == ["accurate", "fast"] * 3 + ["fast"], "...and after 3 fails it goes straight to fast", asked_ways)
+real.read_way, real.read_fails = "accurate", 0
+asked_ways.clear()
+real._read = lambda d, l, w: pretend_read(d, l, w, ())
+real.read_words(pic)
+check(asked_ways == ["accurate"], "accurate reader works: only that one is used", asked_ways)
+del sys.modules["Foundation"]
+if foundation:
+    sys.modules["Foundation"] = foundation
+
 # --- the permission steps
 opened, asked, answers = [], [], []
 M.subprocess = types.SimpleNamespace(Popen=lambda c, **k: opened.append(c), run=M.subprocess.run)
