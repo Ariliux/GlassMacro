@@ -4,13 +4,17 @@ name: Mac build
 
 on:
   workflow_dispatch:
+    inputs:
+      mac:
+        description: macos-latest, or xcode-27 for a Mac with macOS 27
+        default: macos-latest
 
 permissions:
   contents: read
 
 jobs:
   mac:
-    runs-on: macos-latest          # Apple chip (M1 or newer)
+    runs-on: ${{ inputs.mac || 'macos-latest' }}   # Apple chip (M1 or newer)
     timeout-minutes: 40
     env:
       LOG: ${{ github.workspace }}/mac-test-log.txt

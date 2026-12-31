@@ -64,6 +64,19 @@ check(ok is True and len(asked) == 3 and "Step 2 of 3" in asked[1][0] and "Acces
                                                         "Privacy_ListenEvent"], "three steps, each opens its page", asked)
 check(opened[3][-1].replace("\\", "/").endswith("/Applications/GlassMacro.app"), "then it opens GlassMacro again",
       opened[3:])
+opened.clear(), asked.clear()
+M.mac_version, real_version = (lambda: (27, 3)), M.mac_version
+answers[:] = ["Next", "Next", "Done, open GlassMacro again"]
+M.permission_guide_real(["screen_recording", "accessibility", "input_monitoring"], "GlassMacro")
+check("System & App Protection Override" in asked[1][0] and "pick Roblox" in asked[1][0]
+      and "At Any Time" in asked[1][0] and "Screen Recording" in asked[0][0] and "Input Monitoring" in asked[2][0]
+      and opened[1][1].endswith("Privacy_Accessibility"), "macOS 27.3: the new page, only for Roblox", asked)
+M.mac_version = lambda: (27, 2)
+check(M.control_page() == "Accessibility", "macOS 27.2: still Accessibility")
+M.mac_version = real_version
+M.platform, real_platform = types.SimpleNamespace(mac_ver=lambda: ("27.3.1", ("", "", ""), "arm64")), M.platform
+check(M.mac_version() == (27, 3) and M.new_control_page(), "27.3.1 counts as 27.3", M.mac_version())
+M.platform = real_platform
 answers[:] = ["Not now"]
 check(M.permission_guide_real(["accessibility"], "GlassMacro") is False, "Not now: carries on without")
 M.FROZEN, sys.executable = False, sys_exe

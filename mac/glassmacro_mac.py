@@ -46,7 +46,7 @@ CLOSE_AFTER = float(os.environ.get("GLASSMAC_CLOSE_AFTER") or 0)
 PLAY = float(os.environ.get("GLASSMAC_PLAY") or 0)
 QUIET = SIM or CLOSE_AFTER > 0 or PLAY > 0 or os.environ.get("GLASSMAC_CHECK_ONLY") == "1"
 FROZEN = bool(getattr(sys, "frozen", False))             # GlassMacro.app
-MAC_TEST_VER = "mac-beta-2"
+MAC_TEST_VER = "mac-beta-3"
 
 # ---- where everything goes (set before glassmacro reads LOCALAPPDATA) -------
 if SIM:
@@ -437,6 +437,24 @@ class MacBackend:
             out["input_monitoring"] = f"unknown ({exc!r})"
         return out
 
+    def control_details(self):
+        """For the log: macOS 27.3 allows controlling app by app, so "allowed"
+        can be true while Roblox itself isn't."""
+        out = {}
+        try:
+            out["may press keys and click"] = bool(self.Q.CGPreflightPostEventAccess())
+        except Exception as exc:
+            out["may press keys and click"] = f"unknown ({exc!r})"
+        if new_control_page():
+            try:
+                import ApplicationServices as AS
+                key = getattr(AS, "kAXTrustedCheckOptionTargetBundleIdentifier",
+                              "AXTrustedCheckOptionTargetBundleIdentifier")
+                out["Roblox allowed"] = bool(AS.AXIsProcessTrustedWithOptions({key: "com.roblox.RobloxPlayer"}))
+            except Exception as exc:
+                out["Roblox allowed"] = f"unknown ({exc!r})"
+        return out
+
     def ask_permissions(self):
         try:
             if not self.Q.CGPreflightScreenCaptureAccess():
@@ -449,6 +467,11 @@ class MacBackend:
             AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
         except Exception:
             mlog_exc("asking for Accessibility")
+        try:                       # 27.3: this is what puts GlassMacro in the new page's list
+            if new_control_page() and not self.Q.CGPreflightPostEventAccess():
+                self.Q.CGRequestPostEventAccess()
+        except Exception:
+            mlog_exc("asking to press keys and click")
         try:
             if not self.Q.CGPreflightListenEventAccess():
                 self.Q.CGRequestListenEventAccess()
@@ -1590,12 +1613,14 @@ def self_check(gm):
              f"layout {gm.layout_tag()}, supported={gm.screen_supported(*gm.screen_size())}")
         perms = B.permissions()
         mlog(f"permissions: {perms}")
+        if hasattr(B, "control_details"):
+            mlog(f"control: {B.control_details()}")
         missing = [k for k, v in perms.items() if v is False]
         if not QUIET and missing:
             B.ask_permissions()
             who = "GlassMacro" if FROZEN else "Terminal"
             mlog(f"ASKED for permissions ({', '.join(missing)}). Allow {who} in System Settings > "
-                 "Privacy & Security > Screen Recording, Accessibility and Input Monitoring.")
+                 f"Privacy & Security > Screen Recording, {control_page()} and Input Monitoring.")
             if permission_guide(missing, who):
                 return "again"
         h = gm.roblox_hwnd()
@@ -1801,6 +1826,24 @@ PRIVACY = {"screen_recording": ("Screen Recording", "Privacy_ScreenCapture"),
            "input_monitoring": ("Input Monitoring", "Privacy_ListenEvent")}
 
 
+def mac_version():
+    """(27, 3) on macOS 27.3.1; (0,) when it isn't a Mac."""
+    try:
+        return tuple(int(x) for x in platform.mac_ver()[0].split(".")[:2]) or (0,)
+    except ValueError:
+        return (0,)
+
+
+def new_control_page():
+    """macOS 27.3 moved apps like GlassMacro from Accessibility to a new page,
+    where you also pick which apps it may control."""
+    return mac_version() >= (27, 3)
+
+
+def control_page():
+    return "System & App Protection Override" if new_control_page() else "Accessibility"
+
+
 def ask(text, buttons):
     """A small Mac pop-up. The button pressed, or ""."""
     got = subprocess.run(["osascript", "-e", "display dialog " + json.dumps(text, ensure_ascii=False)
@@ -1814,10 +1857,19 @@ def permission_guide(missing, who):
     True: it's opening again, so this one has to close."""
     todo = [PRIVACY[k] for k in missing if k in PRIVACY]
     for i, (name, pane) in enumerate(todo):
+        how = (f"turn on {who} under {name}.\n\n"
+               f"Not in the list? Press + and pick {who}. If macOS asks to quit it, choose Later.")
+        if pane == "Privacy_Accessibility" and new_control_page():
+            name = control_page()
+            how = (f"let {who} control Roblox.\n\n"
+                   f"1. In Privacy & Security, open {name} and pick {who}. Not in the list? Press + and pick it.\n"
+                   "2. Click Choose Apps and pick Roblox.\n"
+                   "3. In the menu next to Roblox, choose At Any Time.\n\n"
+                   f"Don't click Bypass System Protections: {who} only needs Roblox. "
+                   "If macOS asks to quit it, choose Later.")
         subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?" + pane])
         last = i == len(todo) - 1
-        got = ask(f"Step {i + 1} of {len(todo)}: turn on {who} under {name}.\n\n"
-                  f"Not in the list? Press + and pick {who}. If macOS asks to quit it, choose Later.",
+        got = ask(f"Step {i + 1} of {len(todo)}: {how}",
                   ["Not now", "Done, open GlassMacro again" if last else "Next"])
         mlog(f"permission step {i + 1}/{len(todo)} ({name}): {got or 'closed'}")
         if not got or got == "Not now":

@@ -22,6 +22,9 @@ are what we need to make it work.
    TERMINAL in all three:
      - Screen & System Audio Recording  (so it can see the game)
      - Accessibility                    (so it can press keys and click)
+       On macOS 27.3 or newer this one is called System & App Protection
+       Override: pick it there, click Choose Apps, pick Roblox, and set it to
+       At Any Time. Don't click Bypass System Protections.
      - Input Monitoring                 (so F1 / F2 work)
    Then QUIT Terminal completely (Cmd + Q) and do step 2 again.
 
