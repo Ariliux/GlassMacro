@@ -14,6 +14,9 @@ on:
       reader:
         description: accurate, or fast to try the backup text reader
         default: accurate
+      level:
+        description: normal, or session to press keys and move the mouse like on macOS 27.3
+        default: normal
       only:
         description: words = only check Apple's text reader (1 minute), no build
         default: ""
@@ -41,6 +44,7 @@ jobs:
     env:
       LOG: ${{ github.workspace }}/mac-test-log.txt
       GLASSMAC_READER: ${{ inputs.reader }}
+      GLASSMAC_LEVEL: ${{ inputs.level }}
       APPDATA_GM: /Users/runner/Library/Application Support/GlassMacro
     steps:
       - uses: actions/checkout@v4

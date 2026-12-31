@@ -118,6 +118,55 @@ answers[:] = ["Not now"]
 check(M.permission_guide_real(["accessibility"], "GlassMacro") is False, "Not now: carries on without")
 M.FROZEN, sys.executable = False, sys_exe
 
+# --- where presses and moves go in, and Roblox on another Space
+def pretend_quartz(allowed, windows=()):
+    posted = []
+
+    def listed(how, _none):
+        return [w for w in windows if how & 1 == 0 or w.get("kCGWindowIsOnscreen")]
+    q = types.SimpleNamespace(
+        kCGHIDEventTap=0, kCGSessionEventTap=1, kCGEventMouseMoved=5, kCGMouseButtonLeft=0, kCGMouseEventDeltaX=4,
+        kCGMouseEventDeltaY=5, kCGEventLeftMouseDown=1, kCGEventLeftMouseUp=2, kCGEventRightMouseDown=3,
+        kCGEventRightMouseUp=4, kCGMouseButtonRight=1, kCGMouseEventClickState=1, kCGScrollEventUnitLine=1,
+        kCGWindowListOptionAll=0, kCGWindowListOptionOnScreenOnly=1, kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0, CGPreflightPostEventAccess=lambda: allowed, CGWindowListCopyWindowInfo=listed,
+        CGEventCreateMouseEvent=lambda *a: "mouse", CGEventCreateKeyboardEvent=lambda *a: "key",
+        CGEventCreateScrollWheelEvent=lambda *a: "wheel", CGEventSetIntegerValueField=lambda *a: None,
+        CGEventSetFlags=lambda *a: None, CGEventKeyboardSetUnicodeString=lambda *a: None,
+        CGEventPost=lambda tap, ev: posted.append((tap, ev)))
+    b = M.MacBackend.__new__(M.MacBackend)
+    b.Q, b._frac, b._went, b._buttons, b._mods = q, [0.0, 0.0], (0.0, 0.0, -9.0), set(), set()
+    b._wins, b._away, b._roblox_pid = (-9.0, []), (-9.0, []), None
+    b.scale, b.points, b.cursor_points = lambda: 2.0, lambda: (1440, 900), lambda: (100.0, 100.0)
+    return b, posted
+
+
+for allowed, level, what in ((True, 0, "may control the whole Mac: the HID level, like before"),
+                             (False, 1, "may only control Roblox (27.3): one level lower, at the session")):
+    b, posted = pretend_quartz(allowed)
+    b.move_rel_pixels(40, 0), b.move_abs_pixels(200, 200), b.button("left", True), b.button("left", False)
+    b.wheel(-1), b.key(13, True), b.key(13, False), b.type_unicode("a")
+    check(len(posted) == 9 and {t for t, _e in posted} == {level}, what, posted)
+win = {"kCGWindowOwnerName": "Roblox", "kCGWindowLayer": 0, "kCGWindowNumber": 7, "kCGWindowOwnerPID": 70,
+       "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1440, "Height": 900}}
+real_B = M.B
+for shown, hidden, what in ((True, 0, "Roblox on screen"), (False, 1, "Roblox on another Space")):
+    M.B = pretend_quartz(True, [dict(win, kCGWindowIsOnscreen=shown)])[0]
+    M.B.front_pid = lambda: 70 if shown else 1
+    check(M._roblox_ids() == [7] and M._is_iconic(7) == hidden and (M._foreground() == 7) == shown
+          and bool(gm.roblox_hwnd()) and gm.focused() == shown, what + ": it's open"
+          + ("" if shown else ", just not in front - so it isn't restarted"), (M._roblox_ids(), M._is_iconic(7)))
+M.B = pretend_quartz(True, [dict(win, kCGWindowAlpha=0), dict(win, kCGWindowBounds={"Width": 90, "Height": 40}),
+                            dict(win, kCGWindowBounds={"Width": 500, "Height": 500})])[0]
+check(M._roblox_ids() == [] and not gm.roblox_hwnd(), "only invisible or tiny windows: no window, like before")
+M.B = real_B
+asked.clear(), answers.__setitem__(slice(None), ["OK"])
+M.QUIET, M.mac_version = False, lambda: (27, 3)
+M.input_blocked()
+check(len(asked) == 1 and "At Any Time" in asked[0][0] and "System & App Protection Override" in asked[0][0],
+      "nothing arrives in Roblox: it says what to check", asked)
+M.QUIET, M.mac_version = True, real_version
+
 # --- Mac words
 T = M.mac_text
 for old, new in (

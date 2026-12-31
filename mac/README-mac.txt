@@ -24,7 +24,7 @@ are what we need to make it work.
      - Accessibility                    (so it can press keys and click)
        On macOS 27.3 or newer this one is called System & App Protection
        Override: pick it there, click Choose Apps, pick Roblox, and set it to
-       At Any Time. Don't click Bypass System Protections.
+       At Any Time. Don't click Override System Protections.
      - Input Monitoring                 (so F1 / F2 work)
    Then QUIT Terminal completely (Cmd + Q) and do step 2 again.
 

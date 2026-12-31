@@ -18,7 +18,7 @@ For Macs with an Apple chip (M1 or newer).
      - Accessibility                    (so it can press keys and click)
        On macOS 27.3 or newer this one is called System & App Protection
        Override: pick it there, click Choose Apps, pick Roblox, and set it to
-       At Any Time. Don't click Bypass System Protections.
+       At Any Time. Don't click Override System Protections.
      - Input Monitoring                 (so F1 / F2 work)
    After the last one, press "Done, open GlassMacro again".
 

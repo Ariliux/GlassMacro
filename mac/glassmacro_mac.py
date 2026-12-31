@@ -46,7 +46,7 @@ CLOSE_AFTER = float(os.environ.get("GLASSMAC_CLOSE_AFTER") or 0)
 PLAY = float(os.environ.get("GLASSMAC_PLAY") or 0)
 QUIET = SIM or CLOSE_AFTER > 0 or PLAY > 0 or os.environ.get("GLASSMAC_CHECK_ONLY") == "1"
 FROZEN = bool(getattr(sys, "frozen", False))             # GlassMacro.app
-MAC_TEST_VER = "mac-beta-3"
+MAC_TEST_VER = "mac-beta-4"
 
 # ---- where everything goes (set before glassmacro reads LOCALAPPDATA) -------
 if SIM:
@@ -131,6 +131,7 @@ class MacBackend:
         self._grab_way = None
         self._roblox_pid = None
         self._wins = (-9.0, [])
+        self._away = (-9.0, [])
 
     # display (asked of macOS at most every 2 seconds)
     def _cached(self, key, fn):
@@ -177,6 +178,27 @@ class MacBackend:
         return (int(vis.origin.x), int(top), int(vis.origin.x + vis.size.width),
                 int(top + vis.size.height))
 
+    # keys and the mouse
+    def input_level(self):
+        """Where presses and moves go in. macOS 27.3 only takes them at the top
+        (the HID level) from apps that may control the whole Mac, and drops the
+        rest without a word. One level lower, at the session, they arrive in the
+        apps you picked - so being allowed to control only Roblox is enough."""
+        def ask():
+            Q = self.Q
+            try:
+                if os.environ.get("GLASSMAC_LEVEL") == "session" or not Q.CGPreflightPostEventAccess():
+                    mlog("input goes in at the session level (allowed for the picked apps only)", once="level-s")
+                    return Q.kCGSessionEventTap
+            except Exception:
+                mlog_exc("asking how input may go in")
+            mlog("input goes in at the HID level", once="level-h")
+            return Q.kCGHIDEventTap
+        return self._cached("level", ask)
+
+    def _post(self, ev):
+        self.Q.CGEventPost(self.input_level(), ev)
+
     # mouse
     def cursor_points(self):
         p = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
@@ -213,13 +235,13 @@ class MacBackend:
         ev = Q.CGEventCreateMouseEvent(None, self._mouse_type(), (nx, ny), Q.kCGMouseButtonLeft)
         Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventDeltaX, mx)
         Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventDeltaY, my)
-        Q.CGEventPost(Q.kCGHIDEventTap, ev)
+        self._post(ev)
 
     def move_abs_pixels(self, px, py):
         Q, s = self.Q, self.scale()
         ev = Q.CGEventCreateMouseEvent(None, self._mouse_type(), (px / s, py / s),
                                        Q.kCGMouseButtonLeft)
-        Q.CGEventPost(Q.kCGHIDEventTap, ev)
+        self._post(ev)
 
     def button(self, which, down):
         Q = self.Q
@@ -228,14 +250,14 @@ class MacBackend:
         btn = Q.kCGMouseButtonLeft if which == "left" else Q.kCGMouseButtonRight
         ev = Q.CGEventCreateMouseEvent(None, kinds[(which, down)], self.cursor_points(), btn)
         Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventClickState, 1)
-        Q.CGEventPost(Q.kCGHIDEventTap, ev)
+        self._post(ev)
         (self._buttons.add if down else self._buttons.discard)(which)
 
     def wheel(self, notches):
         """One wheel notch is 3 lines, like on Windows."""
         Q = self.Q
         ev = Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitLine, 1, int(notches) * 3)
-        Q.CGEventPost(Q.kCGHIDEventTap, ev)
+        self._post(ev)
 
     # keyboard
     MOD_FLAGS = {56: "Shift", 60: "Shift", 59: "Control", 62: "Control", 58: "Alternate",
@@ -253,7 +275,7 @@ class MacBackend:
             (self._mods.add if down else self._mods.discard)(code)
         ev = Q.CGEventCreateKeyboardEvent(None, code, bool(down))
         Q.CGEventSetFlags(ev, self._flags() | extra_flags)
-        Q.CGEventPost(Q.kCGHIDEventTap, ev)
+        self._post(ev)
 
     def fullscreen(self):
         """Roblox into macOS full screen (what F11 does on Windows): through
@@ -285,7 +307,7 @@ class MacBackend:
         for down in (True, False):
             ev = Q.CGEventCreateKeyboardEvent(None, 0, down)
             Q.CGEventKeyboardSetUnicodeString(ev, len(text), text)
-            Q.CGEventPost(Q.kCGHIDEventTap, ev)
+            self._post(ev)
 
     def key_down_now(self, code):
         """Is this key physically held? (keys this app presses don't count)"""
@@ -316,23 +338,40 @@ class MacBackend:
         self._wins = (now, out)
         return out
 
-    def _roblox_windows(self):
+    def roblox_away(self):
+        """Roblox's windows that are open but not on screen: full screen has
+        its own Space, so looking at another one (or minimising Roblox) hides
+        it. Without this that looked like "running with no window", and
+        GlassMacro restarted Roblox. Same shape as roblox_windows()."""
+        now = time.monotonic()
+        if now - self._away[0] >= 0.5:
+            out = self._roblox_windows(everywhere=True)
+            out.sort(key=lambda w: -w[2][2] * w[2][3])
+            if out:
+                self._roblox_pid = out[0][1]
+                mlog(f"Roblox is open on another Space or minimised: {out[0][2]}", once="away")
+            self._away = (now, out)
+        return self._away[1]
+
+    def _roblox_windows(self, everywhere=False):
         Q = self.Q
         out = []
         infos = Q.CGWindowListCopyWindowInfo(
-            Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements,
-            Q.kCGNullWindowID) or []
+            (Q.kCGWindowListOptionAll if everywhere else Q.kCGWindowListOptionOnScreenOnly)
+            | Q.kCGWindowListExcludeDesktopElements, Q.kCGNullWindowID) or []
         for w in infos:
             owner = str(w.get("kCGWindowOwnerName") or "")
             if not owner.lower().startswith("roblox") or "studio" in owner.lower():
                 continue
             if int(w.get("kCGWindowLayer", 1)) != 0:
                 continue
+            if float(w.get("kCGWindowAlpha", 1)) <= 0:
+                continue
             b = w.get("kCGWindowBounds") or {}
             box = (int(b.get("X", 0)), int(b.get("Y", 0)), int(b.get("Width", 0)),
                    int(b.get("Height", 0)))
-            if box[2] < 200 or box[3] < 150:
-                continue
+            if box[2] < (640 if everywhere else 200) or box[3] < (400 if everywhere else 150):
+                continue                    # apps keep small windows nobody ever sees
             mlog(f"Roblox window: owner '{owner}', pid {w.get('kCGWindowOwnerPID')}, "
                  f"bounds {box} points", once=f"win{owner}{box}")
             out.append((int(w.get("kCGWindowNumber")), int(w.get("kCGWindowOwnerPID")), box))
@@ -466,9 +505,9 @@ class MacBackend:
         can be true while Roblox itself isn't."""
         out = {}
         try:
-            out["may press keys and click"] = bool(self.Q.CGPreflightPostEventAccess())
+            out["may control the whole Mac"] = bool(self.Q.CGPreflightPostEventAccess())
         except Exception as exc:
-            out["may press keys and click"] = f"unknown ({exc!r})"
+            out["may control the whole Mac"] = f"unknown ({exc!r})"
         if new_control_page():
             try:
                 import ApplicationServices as AS
@@ -690,6 +729,9 @@ class SimBackend:
 
     def roblox_windows(self):
         return [(4242, 777, self.win)] if self.win else []
+
+    def roblox_away(self):
+        return []
 
     def front_pid(self):
         return 777
@@ -913,7 +955,7 @@ def _cursor_view():
 
 
 def _roblox_ids():
-    return [w[0] for w in B.roblox_windows()]
+    return [w[0] for w in B.roblox_windows() or B.roblox_away()]
 
 
 def _get_cursor(pp):
@@ -958,7 +1000,7 @@ def _foreground():
 
 
 def _is_iconic(h):
-    return 0 if int(h or 0) in _roblox_ids() else 1
+    return 0 if int(h or 0) in [w[0] for w in B.roblox_windows()] else 1
 
 
 def _window_rect(h, pr):
@@ -1754,6 +1796,55 @@ def self_check(gm):
         mlog_exc("the input check")
 
 
+def stay_awake_ourselves():
+    """No App Nap: GlassMacro's window is hidden behind full-screen Roblox the
+    whole time, and macOS slows hidden apps down."""
+    if SIM or not IS_MAC:
+        return
+    try:
+        from Foundation import NSProcessInfo
+        user_started, latency_critical = 0x00FFFFFF, 0xFF00000000
+        no_nap = user_started & ~(1 << 20)              # the Mac itself may still sleep (caffeinate's job)
+        stay_awake_ourselves.token = NSProcessInfo.processInfo().beginActivityWithOptions_reason_(
+            no_nap | latency_critical, "GlassMacro is playing")
+        t = time.perf_counter()
+        for _ in range(20):
+            time.sleep(0.010)
+        mlog(f"App Nap off; a 10 ms wait takes {(time.perf_counter() - t) * 50:.0f} ms")
+    except Exception:
+        mlog_exc("App Nap")
+
+
+def input_blocked():
+    """Neither the mouse nor one key arrived: say what to check, instead of
+    failing pick after pick."""
+    mlog("INPUT BLOCKED: macOS lets nothing through to Roblox")
+    if QUIET:
+        return
+    ask("macOS doesn't let GlassMacro move the mouse or press keys in Roblox, so it can't play.\n\n"
+        f"Open System Settings > Privacy & Security > {control_page()} and click GlassMacro. "
+        + ("Roblox has to be in its list, set to At Any Time." if new_control_page()
+           else "Its switch has to be on.")
+        + "\n\nThen quit GlassMacro and open it again. If it says this again, send the zip on your Desktop.",
+        ["OK"])
+
+
+def mouse_blocked():
+    """Tries the mouse for real, over Roblox: True when it doesn't follow."""
+    x, y, w, h = B.roblox_windows()[0][2]
+    s = B.scale()
+    for dx in (0, 60):                       # two spots: it could already be on the first one
+        want = x + w / 2 + dx, y + h / 2
+        B.move_abs_pixels(want[0] * s, want[1] * s)
+        time.sleep(0.3)
+        got = B.cursor_points()
+        if abs(got[0] - want[0]) > 4 or abs(got[1] - want[1]) > 4:
+            mlog(f"the mouse stays at {got}, not {want}: Roblox holds it (in a match), or macOS blocks it")
+            return True
+    mlog("the mouse moves")
+    return False
+
+
 def input_check(gm):
     """Does Roblox react to this Mac's keys and mouse? Each step: a picture of
     the middle of the screen before and after; a change well above the
@@ -1767,11 +1858,9 @@ def input_check(gm):
         return
     mlog("INPUT CHECK: pressing W, S, Space and turning the camera in Roblox (15 s)...")
     time.sleep(1.5)
+    stuck, reacted = False, 0
     try:                       # the mouse over the game, not over the menu bar or another window
-        x, y, w, h = B.roblox_windows()[0][2]
-        s = B.scale()
-        B.move_abs_pixels((x + w / 2) * s, (y + h / 2) * s)
-        time.sleep(0.3)
+        stuck = mouse_blocked()
     except Exception:
         mlog_exc("moving the mouse over Roblox")
 
@@ -1818,11 +1907,14 @@ def input_check(gm):
         time.sleep(0.25 if name.startswith("Space") else 0.8)
         change = float(np.abs(before - frame(name.split()[0].lower() + "-after")).mean())
         said = "REACTED" if change > max(3 * noise, 2.0) else "no reaction"
+        reacted += said == "REACTED"
         mlog(f"INPUT CHECK {name}: change {change:.1f} -> {said}")
         if undo:
             undo()
         time.sleep(0.6)
     mlog(f"INPUT CHECK done; cursor now {gm.cursor_pos()}")
+    if stuck and not reacted:
+        input_blocked()
 
 
 def save_shot(rgb_array_or_img, tag):
@@ -1968,7 +2060,7 @@ def permission_guide(missing, who):
                    f"1. In Privacy & Security, open {name} and pick {who}. Not in the list? Press + and pick it.\n"
                    "2. Click Choose Apps and pick Roblox.\n"
                    "3. In the menu next to Roblox, choose At Any Time.\n\n"
-                   f"Don't click Bypass System Protections: {who} only needs Roblox. "
+                   f"Don't click Override System Protections: {who} only needs Roblox. "
                    "If macOS asks to quit it, choose Later.")
         subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?" + pane])
         last = i == len(todo) - 1
@@ -2048,6 +2140,7 @@ def main():
     if not FROZEN:
         os.chdir(gm_dir)
     mlog(f"---- GlassMacro Mac test start ({MAC_TEST_VER}) ----")
+    stay_awake_ourselves()
     try:
         import glassmacro as gm
     except Exception:
