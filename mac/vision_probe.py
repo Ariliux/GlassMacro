@@ -57,10 +57,55 @@ except Exception as exc:
     print("compute devices:", repr(exc)[:200])
 for pic, data in PICS.items():
     for name, level in (("accurate", 0), ("fast", 1)):
-        for rev in (0, 3, 2, 1):
-            for cpu in (False, True):
-                try:
-                    said = read(data, level, rev, "en-US", cpu)
-                except Exception as exc:
-                    said = repr(exc)[:200]
-                print(f"{pic:5} {name:8} revision {rev or 'default'} {'cpu only' if cpu else '        '}: {said}", flush=True)
+        print(f"{pic:5} {name:8}: {read(data, level, 0, 'en-US')}", flush=True)
+
+# can the accurate one run on another part of this Mac?
+try:
+    for kind in ("CPU", "GPU", "NeuralEngine"):
+        req = R.alloc().init()
+        req.setRecognitionLevel_(0)
+        stages = req.supportedComputeStageDevicesAndReturnError_(None)[0] or {}
+        for stage, devices in stages.items():
+            for dev in devices:
+                if kind in str(dev):
+                    req.setComputeDevice_forComputeStage_(dev, stage)
+                    h = Vision.VNImageRequestHandler.alloc().initWithData_options_(PICS["big"], None)
+                    ok, err = h.performRequests_error_([req], None)
+                    print("accurate on", kind, "ok", ok, len(req.results() or []), "words", str(err)[:300], flush=True)
+except Exception as exc:
+    print("picking a device:", repr(exc)[:300])
+
+# the pretend picker, read by the fast one in several sizes
+import cv2
+import numpy as np
+import sys
+sys.path.insert(0, HERE)
+import pretend_rivals as P
+game = P.Game(12)
+game.tab, game.slots = 0, [None] * 4
+full = cv2.cvtColor(np.array(game.picture()), cv2.COLOR_RGB2GRAY)
+
+
+def words(gray, level=1):
+    raw = cv2.imencode(".png", gray)[1].tobytes()
+    req = R.alloc().init()
+    req.setRecognitionLevel_(level)
+    req.setUsesLanguageCorrection_(False)
+    req.setRecognitionLanguages_(["en-US"])
+    h = Vision.VNImageRequestHandler.alloc().initWithData_options_(NSData.dataWithBytes_length_(raw, len(raw)), None)
+    t = time.time()
+    h.performRequests_error_([req], None)
+    return [str(o.topCandidates_(1)[0].string()) for o in (req.results() or [])], time.time() - t
+
+
+WANT = ["Random"] + P.NAMES
+clean = lambda w: "".join(c for c in w.lower() if c.isalpha())
+for area, pic in (("whole", full), ("grid", full[380:1000, 560:1400])):
+    for how in ("plain", "inverted", "blurred"):
+        for k in (1, 1.25, 1.5, 1.75, 2, 2.5, 3):
+            g = cv2.resize(pic, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
+            g = 255 - g if how == "inverted" else cv2.GaussianBlur(g, (0, 0), 0.6 * k) if how == "blurred" else g
+            got, secs = words(g)
+            all_ = clean("".join(got))
+            missing = [w for w in WANT if clean(w) not in all_]
+            print(f"{area:5} {how:8} x{k:<4} {secs:.2f}s found {len(WANT) - len(missing)}/{len(WANT)}, missing {missing}", flush=True)

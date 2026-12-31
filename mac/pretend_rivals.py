@@ -176,7 +176,8 @@ def main():
 
     def press(e):
         _w, _h, k, x0, y0 = place()
-        hit = game.press((e.x - x0) / k, (e.y - y0) / k)
+        # clicked while the picker was still being drawn: the player couldn't see it yet
+        hit = "game" if last.get("opening") else game.press((e.x - x0) / k, (e.y - y0) / k)
         say("click", hit=hit, at=[e.x, e.y])
         if hit != "game":
             draw()
@@ -203,6 +204,9 @@ def main():
             game.tab, game.slots = 0, [None] * 4
             say("picker")
             draw()
+            last["opening"] = True
+            root.update()
+            last["opening"] = False
         root.after(50, tick)
     cv.bind("<ButtonPress-1>", press)
     cv.bind("<ButtonPress-2>", lambda e: say("right"))
