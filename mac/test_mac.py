@@ -14,6 +14,7 @@ import zipfile
 
 os.environ["GLASSMAC_SIM"] = "1"
 os.environ["GLASSMACRO_NO_SEND"] = "1"
+os.environ.pop("GLASSMAC_LEVEL", None)          # the session level is only forced for the pretend Rivals
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
 import glassmacro_mac as M                                   # noqa: E402
