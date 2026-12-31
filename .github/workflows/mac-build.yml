@@ -8,6 +8,9 @@ on:
       mac:
         description: macos-latest, or xcode-27 for a Mac with macOS 27
         default: macos-latest
+      screen:
+        description: 1080p, or air for a pretend MacBook Air screen (16:10, Retina)
+        default: 1080p
 
 permissions:
   contents: read
@@ -69,7 +72,12 @@ jobs:
         run: |
           venv/bin/pyinstaller --noconfirm --windowed --name RobloxPlayer \
             --add-data "auto_random.png:." --add-data "mac/fonts:fonts" mac/pretend_rivals.py > /dev/null 2>&1
-          venv/bin/python mac/set_screen.py
+          if [ "${{ inputs.screen }}" = air ]; then
+            venv/bin/python mac/air_screen.py 200 &
+            sleep 8
+          else
+            venv/bin/python mac/set_screen.py
+          fi
           rm -rf "$APPDATA_GM"
           open -n dist/RobloxPlayer.app --args "$PWD/pretend.txt" 10 42
           sleep 8

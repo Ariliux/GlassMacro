@@ -158,13 +158,14 @@ def main():
 
     def place():
         w, h = max(2, cv.winfo_width()), max(2, cv.winfo_height())
-        k = h / H
-        return w, h, k, (w - W * k) / 2
+        # Smaller layouts draw the menu a bit bigger, from the middle (measured in the real Rivals)
+        k = h / H * (1 + 0.18 * (H / h - 1) if h >= 720 else 1)
+        return w, h, k, (w - W * k) / 2, (h - H * k) / 2
 
     def draw(*_):
-        w, h, k, x0 = place()
+        w, h, k, x0, y0 = place()
         t, im, full = time.time(), Image.new("RGB", (w, h)), game.picture()
-        im.paste(full if h == H else full.resize((round(W * k), h), Image.BILINEAR), (round(x0), 0))
+        im.paste(full if h == H else full.resize((round(W * k), round(H * k)), Image.BILINEAR), (round(x0), round(y0)))
         root.photo = ImageTk.PhotoImage(im)
         cv.itemconfigure(pic, image=root.photo)
         root.update_idletasks()
@@ -174,8 +175,8 @@ def main():
             say("size", w=w, h=h, screen=[root.winfo_screenwidth(), root.winfo_screenheight()])
 
     def press(e):
-        _w, _h, k, x0 = place()
-        hit = game.press((e.x - x0) / k, e.y / k)
+        _w, _h, k, x0, y0 = place()
+        hit = game.press((e.x - x0) / k, (e.y - y0) / k)
         say("click", hit=hit, at=[e.x, e.y])
         if hit != "game":
             draw()
