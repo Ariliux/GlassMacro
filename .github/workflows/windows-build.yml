@@ -65,9 +65,17 @@ jobs:
       - name: Make the one GlassMacro.exe
         shell: pwsh
         run: |
-          choco install innosetup --version=6.7.3 --allow-downgrade -y --no-progress
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp windows\GlassMacro.iss
+          # Inno Setup from its own GitHub (Chocolatey doesn't have 6.7.3), only if it is exactly that file
+          $setup = "$env:RUNNER_TEMP\innosetup-6.7.3.exe"
+          $inno = "$env:RUNNER_TEMP\Inno Setup 6.7.3"
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe" -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732") {
+            Write-Host "::error::this isn't the Inno Setup 6.7.3 we expect"
+            exit 1
+          }
+          $p = Start-Process $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /ALLUSERS /DIR=`"$inno`"" -Wait -PassThru
+          if ($p.ExitCode) { exit $p.ExitCode }
+          & "$inno\ISCC.exe" /Qp windows\GlassMacro.iss
           exit $LASTEXITCODE
 
       - name: Check it (version, that it opens, and that it closes)
