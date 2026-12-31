@@ -59,6 +59,7 @@ sys.modules["Foundation"] = types.SimpleNamespace(NSData=types.SimpleNamespace(
 box = types.SimpleNamespace(origin=types.SimpleNamespace(x=0.1, y=0.5), size=types.SimpleNamespace(width=0.4, height=0.1))
 word = types.SimpleNamespace(boundingBox=lambda: box, topCandidates_=lambda n: [types.SimpleNamespace(
     string=lambda: "Random", boundingBoxForRange_error_=lambda r, e: (None, None))])
+M.MacBackend.read_way = "accurate"                      # whatever GLASSMAC_READER says
 real, asked_ways = M.MacBackend.__new__(M.MacBackend), []
 
 
@@ -70,8 +71,15 @@ def pretend_read(data, lang, way, broken=("accurate",)):
 real._read = pretend_read
 pic = gm.np.zeros((100, 200), gm.np.uint8)
 got = [real.read_words(pic) for _ in range(4)]
-check(all(g and g[0][:3] == ("Random", 20, 40) for g in got), "accurate reader broken: every read still works", got)
-check(asked_ways == ["accurate", "fast"] * 3 + ["fast"], "...and after 3 fails it goes straight to fast", asked_ways)
+check(all([q[:3] for q in g] == [("Random", 20, 40)] * 3 and [q[5] for q in g] == [0, 1, 2] for g in got),
+      "accurate reader broken: every read still works, at three sizes", got)
+check(asked_ways == (["accurate"] + ["fast"] * 3) * 3 + ["fast"] * 3, "...and after 3 fails it goes straight to fast",
+      asked_ways)
+for said, want in (("Gr.enade.Launcher", ["Grenade", "Launcher"]), ("Map: Test", ["Map:", "Test"]),
+                   ("Dr-ill Mor.tar", ["Drill", "Mortar"]), ("v1.3.3", ["v1.3.3"]), ("Random", ["Random"])):
+    check([q[0] for q in real._split(said, "fast")] == want, f"the fast reader's {said}", real._split(said, "fast"))
+check([q[0] for q in real._split("Gr.enade Launcher", "accurate")] == ["Gr.enade", "Launcher"],
+      "the accurate reader's words stay as they are")
 real.read_way, real.read_fails = "accurate", 0
 asked_ways.clear()
 real._read = lambda d, l, w: pretend_read(d, l, w, ())

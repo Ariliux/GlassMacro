@@ -523,7 +523,8 @@ class MacBackend:
 
     # Apple has two readers. On GitHub's macOS 27 the accurate one fails on
     # every picture and the fast one works, so: accurate, and fast when it fails.
-    read_way, read_fails = "accurate", 0
+    # GLASSMAC_READER=fast tries the fast one on a Mac where both work.
+    read_way, read_fails = os.environ.get("GLASSMAC_READER") or "accurate", 0
 
     @staticmethod
     def _levels():
@@ -542,25 +543,53 @@ class MacBackend:
         ok, err = handler.performRequests_error_([req], None)
         return bool(ok), list(req.results() or []), err
 
+    # The fast one misses a name here and there, but not the same ones at every
+    # size: these three together read Random and Grenade Launcher on a 1080p and
+    # on a MacBook Air screen, every time (GitHub's Mac, 2026-12-31).
+    FAST_SIZES = (1.0, 0.85, 1.25)
+
     def read_words(self, gray, lang="en-US"):
         """[(text, x, y, w, h, line)] like Windows' reader, from a greyscale numpy picture."""
+        if self.read_way == "accurate":
+            words = self._read_picture(gray, lang, "accurate")
+            if words is not None:
+                self.read_fails = 0
+                return words
+            self.read_fails += 1
+            if self.read_fails >= 3:                 # not just once: stop trying it
+                self.read_way = "fast"
+        import cv2
+        out, lines = [], 0
+        for k in self.FAST_SIZES:
+            pic = gray if k == 1.0 else cv2.resize(gray, None, fx=k, fy=k, interpolation=(
+                cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC))
+            for t, x, y, ww, hh, line in self._read_picture(pic, lang, "fast") or []:
+                out.append((t, int(round(x / k)), int(round(y / k)), int(round(ww / k)), int(round(hh / k)),
+                            lines + line))
+            lines = max([q[5] for q in out] or [-1]) + 1
+        return out
+
+    @staticmethod
+    def _split(text, way):
+        """[(word, where it starts, how long)]. The fast reader writes
+        "Gr.enade.Launcher": a dot before a capital is a space, others go."""
+        if way != "fast":
+            return [(m.group(), m.start(), len(m.group())) for m in re.finditer(r"\S+", text)]
+        return [(re.sub(r"(?<=[^\W\d_])[.\u2022*:-]+(?=[^\W\d_])", "", m.group()), m.start(), len(m.group()))
+                for m in re.finditer(r"(?:(?![.\u2022*]+[A-Z])\S)+", text)]
+
+    def _read_picture(self, gray, lang, way):
+        """One read. None: the reader itself failed."""
         from Foundation import NSData
         import cv2
         h, w = gray.shape[:2]
         ok, png = cv2.imencode(".png", gray)
         raw = png.tobytes()
         data = NSData.dataWithBytes_length_(raw, len(raw))
-        ok, found, err = self._read(data, lang, self.read_way)
-        if not ok and self.read_way == "accurate":
-            mlog(f"Apple's accurate reader failed ({err}): using the fast one", once="fastread")
-            self.read_fails += 1
-            if self.read_fails >= 3:                 # not just once: stop trying it
-                self.read_way = "fast"
-            ok, found, err = self._read(data, lang, "fast")
-        elif ok:
-            self.read_fails = 0
+        ok, found, err = self._read(data, lang, way)
         if not ok:
-            mlog(f"Apple's reader failed ({lang}): {err}", once=f"noread{lang}")
+            mlog(f"Apple's {way} reader failed ({lang}): {err}", once=f"noread{way}{lang}")
+            return None
         lines = []
         for obs in found:
             cands = obs.topCandidates_(1)
@@ -569,13 +598,11 @@ class MacBackend:
             cand = cands[0]
             text = str(cand.string())
             lb = obs.boundingBox()
-            words, pos = [], 0
-            for word in text.split():
-                start = text.find(word, pos)
-                pos = start + len(word)
+            words = []
+            for word, start, size in self._split(text, way):
                 bb = lb
                 try:
-                    box, _err = cand.boundingBoxForRange_error_((start, len(word)), None)
+                    box, _err = cand.boundingBoxForRange_error_((start, size), None)
                     if box is not None:
                         bb = box.boundingBox()
                 except Exception:

@@ -11,6 +11,9 @@ on:
       screen:
         description: 1080p, or air for a pretend MacBook Air screen (16:10, Retina)
         default: 1080p
+      reader:
+        description: accurate, or fast to try the backup text reader
+        default: accurate
       only:
         description: words = only check Apple's text reader (1 minute), no build
         default: ""
@@ -37,6 +40,7 @@ jobs:
     timeout-minutes: 40
     env:
       LOG: ${{ github.workspace }}/mac-test-log.txt
+      GLASSMAC_READER: ${{ inputs.reader }}
       APPDATA_GM: /Users/runner/Library/Application Support/GlassMacro
     steps:
       - uses: actions/checkout@v4
