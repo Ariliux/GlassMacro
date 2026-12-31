@@ -11,12 +11,28 @@ on:
       screen:
         description: 1080p, or air for a pretend MacBook Air screen (16:10, Retina)
         default: 1080p
+      only:
+        description: words = only check Apple's text reader (1 minute), no build
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
+  words:
+    if: inputs.only == 'words'
+    runs-on: ${{ inputs.mac || 'macos-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Which ways of reading text work here?
+        run: |
+          python3 -m venv venv
+          venv/bin/python -m pip install -q pillow pyobjc-framework-Vision
+          venv/bin/python mac/vision_probe.py
+
   mac:
+    if: inputs.only != 'words'
     runs-on: ${{ inputs.mac || 'macos-latest' }}   # Apple chip (M1 or newer)
     timeout-minutes: 40
     env:
