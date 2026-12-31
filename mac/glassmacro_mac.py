@@ -1407,6 +1407,40 @@ def patch(gm):
         return _peek(self, log)
     gm.GlassMacro._ai_peek = _ai_peek
 
+    # it looks, jumps, then shoots. When the picker opened in between, the shot
+    # landed on Random (2 of 5 rounds on GitHub's Mac). So: one more look at the
+    # spot where Random was last seen, right before every shot.
+    _find, _shoot, seen = gm.find_random, gm.click_here, {}
+
+    def find_random(cal, tile, threshold, shot=None):
+        score, pos = _find(cal, tile, threshold, shot)
+        if pos is not None:
+            seen.update(cal=cal, tile=tile, threshold=threshold, pos=pos)
+        return score, pos
+    gm.find_random = find_random
+
+    def picker_open():
+        if not seen:
+            return False
+        try:
+            th, tw = seen["tile"].shape[:2]
+            ax, ay = seen["cal"]["anchor_offset"]
+            x, y = int(seen["pos"][0] - ax), int(seen["pos"][1] - ay)
+            part = gm.grab_gray()[max(0, y - 40):y + th + 40, max(0, x - 40):x + tw + 40]
+            if part.shape[0] < th or part.shape[1] < tw:
+                return False
+            return _find(seen["cal"], seen["tile"], seen["threshold"], part)[1] is not None
+        except Exception:
+            mlog_exc("the look before a shot")
+            return False
+
+    def click_here():
+        if picker_open():
+            mlog("the picker just opened - no shot")
+        else:
+            _shoot()
+    gm.click_here = click_here
+
     stats = {"n": 0, "secs": 0.0}
 
     def ocr_words(gray, eng=None):

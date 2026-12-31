@@ -152,6 +152,25 @@ two = gm.GlassMacro._ai_peek(me, print), len(looked)
 gm.find_random, gm.picker_hint = real_find, real_hint
 check(one == (True, 0) and two == (False, 1), "a picker that just opened doesn't need the AI again", (one, two))
 
+# --- never a shot into a picker that opened since the last look
+rng, real_gray = gm.np.random.default_rng(5), gm.grab_gray
+game = rng.integers(0, 255, (1080, 1920), gm.np.uint8)
+tile = rng.integers(0, 255, (60, 60), gm.np.uint8)
+menu = game.copy()
+menu[450:510, 600:660] = tile
+cal = {"anchor_offset": (30, 34)}
+shots = lambda: sum(1 for c in M.B.calls if c[0] == "button")
+found = gm.find_random(cal, tile, 0.82, menu)
+gm.grab_gray = lambda *a, **k: menu
+M.B.calls.clear()
+gm.click_here()
+into_menu = shots()
+gm.grab_gray = lambda *a, **k: game
+gm.click_here()
+gm.grab_gray = real_gray
+check(found[1] == (630, 484) and into_menu == 0 and shots() == 2, "no shot into a picker that just opened",
+      (found, into_menu, shots()))
+
 # --- the mouse, on a pretend Quartz that is slow to move the pointer
 posts, where = [], [100.0, 100.0]
 P = lambda x, y: types.SimpleNamespace(x=x, y=y)
