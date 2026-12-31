@@ -11,6 +11,11 @@
 </p>
 
 <p align="center">
+  🌐 <b>GlassMacro has its own website now!</b> <a href="https://glassmacro.com"><b>glassmacro.com</b></a><br>
+  Watch it play, see how to set it up, and get your questions answered.
+</p>
+
+<p align="center">
   <a href="../../releases/latest"><b>Download</b></a> ·
   <a href="#setting-it-up"><b>Set it up</b></a> ·
   <a href="#if-something-goes-wrong"><b>Problems?</b></a> ·
