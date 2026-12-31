@@ -6,7 +6,7 @@ the weapon picker, click the right tiles and check them, with real Mac clicks
 and screenshots. The weapons are made up. Everything it notices goes to a log
 that mac/check_play.py reads.
 
-    python mac/pretend_rivals.py log.txt [seconds between pickers]
+    python mac/pretend_rivals.py log.txt [seconds between pickers] [seconds until the first]
 """
 import json
 import os
@@ -51,9 +51,9 @@ def fit(text, wide, most):
 
 
 class Game:
-    def __init__(self, every):
+    def __init__(self, every, first=None):
         self.every, self.tab, self.slots = every, None, [None] * 4
-        self.cam, self.next, self.menus = [0, 0], time.time() + every, {}
+        self.cam, self.next, self.menus = [0, 0], time.time() + (every if first is None else first), {}
         rng = np.random.default_rng(5)
         self.world = Image.fromarray(rng.integers(20, 95, (14, 24, 3)).astype(np.uint8)).resize(
             (W + 800, H + 400), Image.BICUBIC)
@@ -143,7 +143,7 @@ def main():
     import tkinter as tk
     from PIL import ImageTk
     path = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PRETEND_LOG", "pretend.txt")
-    game = Game(float(sys.argv[2]) if len(sys.argv) > 2 else 12.0)
+    game = Game(*(float(v) for v in (sys.argv[2:4] or ["12"])))
     t0 = time.time()
 
     def say(kind, **more):

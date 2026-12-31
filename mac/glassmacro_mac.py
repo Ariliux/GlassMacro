@@ -466,6 +466,14 @@ class MacBackend:
         except Exception:
             return ["en-US"]
 
+    def my_languages(self):
+        """The languages in System Settings, best first."""
+        try:
+            from Foundation import NSLocale
+            return [str(x) for x in NSLocale.preferredLanguages()]
+        except Exception:
+            return ["en-US"]
+
     def read_words(self, gray, lang="en-US"):
         """[(text, x, y, w, h, line)] like Windows' reader, from a greyscale numpy picture."""
         import Vision
@@ -605,7 +613,10 @@ class SimBackend:
         pass
 
     def vision_languages(self):
-        return ["en-US", "ru-RU", "ja-JP", "ko-KR", "zh-Hans"]
+        return ["en-US", "ru-RU", "ja-JP", "ko-KR", "zh-Hans", "zh-Hant", "yue-Hans"]
+
+    def my_languages(self):
+        return ["en-US"]
 
     def read_words(self, gray, lang="en-US"):
         self.calls.append(("ocr", gray.shape, lang))
@@ -1340,6 +1351,15 @@ def set_icon(self, gm):
         mlog_exc("dock icon")
 
 
+def same_language(tag, mine):
+    """Is Apple Vision's "zh-Hans" the Mac's "zh-Hans-US"? (Simplified and
+    traditional Chinese are two different readers.)"""
+    a, b = tag.lower().split("-"), mine.lower().split("-")
+    script = lambda p: next((x for x in p if x in ("hans", "hant")),
+                            "hant" if {"tw", "hk", "mo"} & set(p) else "hans")
+    return a[0] == b[0] and (a[0] != "zh" or script(a) == script(b))
+
+
 def patch(gm):
     if SIM:            # a Mac's window size: macOS does Retina itself, so the UI library uses 1x
         gm.ctk.ScalingTracker.get_window_dpi_scaling = classmethod(lambda cls, window: 1)
@@ -1360,10 +1380,16 @@ def patch(gm):
     def more():
         if "more" not in gm._AUTO:
             try:
-                langs = B.vision_languages()
-                mlog(f"Apple Vision reads: {', '.join(langs)}", once="langs")
+                # Windows lists the readers that came with your languages. Apple
+                # Vision lists all 30+, and every extra one is a whole read more:
+                # the check after a pick took 8 s and missed the next picker.
+                langs, mine = B.vision_languages(), B.my_languages()
                 gm._AUTO["more"] = [(t, VisionEngine(t)) for t in langs
-                                    if t.split("-")[0].lower() in gm.SCRIPT_LANGS]
+                                    if t.split("-")[0].lower() in gm.SCRIPT_LANGS
+                                    and any(same_language(t, m) for m in mine)]
+                mlog(f"this Mac's languages: {', '.join(mine)}; extra readers: "
+                     f"{', '.join(t for t, _e in gm._AUTO['more']) or 'none'}; Apple Vision has {len(langs)}",
+                     once="langs")
             except Exception:
                 mlog_exc("Vision languages")
                 gm._AUTO["more"] = []
@@ -1568,6 +1594,13 @@ def input_check(gm):
         return
     mlog("INPUT CHECK: pressing W, S, Space and turning the camera in Roblox (15 s)...")
     time.sleep(1.5)
+    try:                       # the mouse over the game, not over the menu bar or another window
+        x, y, w, h = B.roblox_windows()[0][2]
+        s = B.scale()
+        B.move_abs_pixels((x + w / 2) * s, (y + h / 2) * s)
+        time.sleep(0.3)
+    except Exception:
+        mlog_exc("moving the mouse over Roblox")
 
     def frame(tag):
         img = gm.grab_bgr()

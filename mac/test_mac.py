@@ -126,6 +126,21 @@ check("log.txt" in z.namelist() and "settings.json" in z.namelist() and hook not
       and "/Users/" + os.path.basename(home) not in text and home not in text,
       "the tester's zip: no name and no webhook link in it")
 
+# --- only the readers for this Mac's own languages (all 30 took 8 s after every pick)
+def readers(*mine):
+    M.B.my_languages = lambda: list(mine)
+    gm._AUTO.pop("more", None)
+    return [t for t, _e in gm.ocr_engines_more()]
+
+
+got = [readers("en-US"), readers("ru-US", "en-US"), readers("zh-Hant-TW"), readers("zh-CN"), readers("de-DE", "ja-JP")]
+check(got == [[], ["ru-RU"], ["zh-Hant"], ["zh-Hans"], ["ja-JP"]], "extra readers: only this Mac's own languages", got)
+readers("en-US")
+M.B.calls.clear()
+gm.read_held(gm.np.zeros((1080, 1920, 3), gm.np.uint8), 1.0)
+reads = [c for c in M.B.calls if c[0] == "ocr"]
+check(0 < len(reads) <= 2, f"the check of what you're holding: {len(reads)} reads on an English Mac", reads)
+
 # --- the mouse, on a pretend Quartz that is slow to move the pointer
 posts, where = [], [100.0, 100.0]
 P = lambda x, y: types.SimpleNamespace(x=x, y=y)

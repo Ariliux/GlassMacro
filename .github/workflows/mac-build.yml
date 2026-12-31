@@ -67,14 +67,14 @@ jobs:
             --add-data "auto_random.png:." --add-data "mac/fonts:fonts" mac/pretend_rivals.py > /dev/null 2>&1
           venv/bin/python mac/set_screen.py
           rm -rf "$APPDATA_GM"
-          open -n dist/RobloxPlayer.app --args "$PWD/pretend.txt" 10
+          open -n dist/RobloxPlayer.app --args "$PWD/pretend.txt" 10 42
           sleep 8
-          GLASSMAC_PLAY=110 perl -e 'alarm shift; exec @ARGV' 300 dist/GlassMacro.app/Contents/MacOS/GlassMacro || echo "exit $?"
+          GLASSMAC_PLAY=100 perl -e 'alarm shift; exec @ARGV' 300 dist/GlassMacro.app/Contents/MacOS/GlassMacro || echo "exit $?"
           pkill -f RobloxPlayer || true
           mkdir -p play && cp "$APPDATA_GM"/mac-test/*.jpg "$APPDATA_GM"/mac-test/mac-test-log.txt "$APPDATA_GM"/log.txt pretend.txt play/ || true
           echo "===== GlassMacro's log ====="; cat "$APPDATA_GM/log.txt"
           echo "===== how it did ====="
-          venv/bin/python mac/check_play.py pretend.txt 3
+          venv/bin/python mac/check_play.py pretend.txt 3 play/mac-test-log.txt
 
       - name: Make GlassMacro.dmg
         run: |

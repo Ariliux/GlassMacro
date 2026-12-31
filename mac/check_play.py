@@ -1,5 +1,5 @@
 """How did GlassMacro do in the pretend Rivals? Reads the log pretend_rivals.py
-wrote.   python mac/check_play.py pretend.txt [loadouts it should have picked]"""
+wrote.   python mac/check_play.py pretend.txt [loadouts it should have picked] [mac-test-log.txt]"""
 import json
 import sys
 
@@ -47,5 +47,11 @@ check(bool(done) and all([h["tile"] for h in r["hits"][1:]] == ["Random"] * 3 fo
 check(bool(offs) and max(offs) <= 20, f"clicks land in the middle of the tile: at most {max(offs or [999]):.0f} px off")
 check(keys.get("space", 0) >= 2, f"it jumps between pickers: {keys}")
 check(shots >= 1, f"it shoots between pickers: {shots} clicks")
+later = [r["end"] - r["open"] for r in done[1:]]        # the first one also learns the picker
+check(bool(later) and max(later) <= 8, f"it picks right away: {', '.join(f'{t:.1f} s' for t in later) or 'never'}")
+if len(sys.argv) > 3:
+    steps = [ln.split("INPUT CHECK ")[1].strip() for ln in open(sys.argv[3], encoding="utf-8") if "-> " in ln
+             and "INPUT CHECK " in ln]
+    check(len(steps) == 4 and all("REACTED" in t for t in steps), f"the game feels keys and mouse: {steps}")
 print("ALL GOOD" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)
