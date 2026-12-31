@@ -141,6 +141,17 @@ gm.read_held(gm.np.zeros((1080, 1920, 3), gm.np.uint8), 1.0)
 reads = [c for c in M.B.calls if c[0] == "ocr"]
 check(0 < len(reads) <= 2, f"the check of what you're holding: {len(reads)} reads on an English Mac", reads)
 
+# --- a picker that opened during a slow look: the saved setup picks it, no second AI read
+real_find, real_hint, looked = gm.find_random, gm.picker_hint, []
+gm.picker_hint = lambda *a: looked.append(1) or False
+me = types.SimpleNamespace(cal={}, tile=None, threshold=lambda: 0.82, _grab_both=lambda: (None, None))
+gm.find_random = lambda *a, **k: (0.99, (632, 484))
+one = gm.GlassMacro._ai_peek(me, print), len(looked)
+gm.find_random = lambda *a, **k: (0.30, None)
+two = gm.GlassMacro._ai_peek(me, print), len(looked)
+gm.find_random, gm.picker_hint = real_find, real_hint
+check(one == (True, 0) and two == (False, 1), "a picker that just opened doesn't need the AI again", (one, two))
+
 # --- the mouse, on a pretend Quartz that is slow to move the pointer
 posts, where = [], [100.0, 100.0]
 P = lambda x, y: types.SimpleNamespace(x=x, y=y)

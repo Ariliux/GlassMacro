@@ -163,10 +163,12 @@ def main():
 
     def draw(*_):
         w, h, k, x0 = place()
-        im = Image.new("RGB", (w, h))
-        im.paste(game.picture().resize((round(W * k), h), Image.BILINEAR), (round(x0), 0))
+        t, im, full = time.time(), Image.new("RGB", (w, h)), game.picture()
+        im.paste(full if h == H else full.resize((round(W * k), h), Image.BILINEAR), (round(x0), 0))
         root.photo = ImageTk.PhotoImage(im)
         cv.itemconfigure(pic, image=root.photo)
+        root.update_idletasks()
+        last["draw"] = round(time.time() - t, 3)
         if last["size"] != (w, h):
             last["size"] = (w, h)
             say("size", w=w, h=h, screen=[root.winfo_screenwidth(), root.winfo_screenheight()])
@@ -177,6 +179,7 @@ def main():
         say("click", hit=hit, at=[e.x, e.y])
         if hit != "game":
             draw()
+            say("drawn", secs=last["draw"])
 
     def turn(e):
         if last["x"] is not None and game.tab is None:

@@ -47,6 +47,9 @@ check(bool(done) and all([h["tile"] for h in r["hits"][1:]] == ["Random"] * 3 fo
 check(bool(offs) and max(offs) <= 20, f"clicks land in the middle of the tile: at most {max(offs or [999]):.0f} px off")
 check(keys.get("space", 0) >= 2, f"it jumps between pickers: {keys}")
 check(shots >= 1, f"it shoots between pickers: {shots} clicks")
+drawn = sorted(e["secs"] for e in log if e["kind"] == "drawn")
+if drawn:
+    print(f"      (the pretend game itself takes {drawn[len(drawn) // 2]:.2f} s to draw a tab)")
 later = [r["end"] - r["open"] for r in done[1:]]        # the first one also learns the picker
 check(bool(later) and max(later) <= 8, f"it picks right away: {', '.join(f'{t:.1f} s' for t in later) or 'never'}")
 if len(sys.argv) > 3:

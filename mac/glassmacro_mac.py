@@ -1396,6 +1396,17 @@ def patch(gm):
         return gm._AUTO["more"]
     gm.ocr_engines_more = more
 
+    # reading takes longer here than on Windows, so a picker can open in the
+    # middle of a look. The saved setup gets a second try before the AI reads
+    # the whole screen again (4 to 7 s).
+    _peek = gm.GlassMacro._ai_peek
+
+    def _ai_peek(self, log):
+        if gm.find_random(self.cal, self.tile, self.threshold())[1] is not None:
+            return True
+        return _peek(self, log)
+    gm.GlassMacro._ai_peek = _ai_peek
+
     stats = {"n": 0, "secs": 0.0}
 
     def ocr_words(gray, eng=None):
