@@ -2070,7 +2070,10 @@ def new_control_page():
 
 
 def control_page():
-    return "System & App Protection Override" if new_control_page() else "Accessibility"
+    """What macOS calls the page where an app may press keys and click."""
+    if new_control_page():
+        return "System & App Protection Override"
+    return "Device Control and Data Access" if mac_version() >= (27,) else "Accessibility"
 
 
 def _dialog(text, buttons):
@@ -2228,12 +2231,13 @@ def permission_guide(missing, who):
     turned_on = 0
     for i, key in enumerate(todo):
         name, pane = PRIVACY[key]
+        if key == "accessibility":
+            name = control_page()
         how = (f"turn on {who} under {name}.\n\n"
                f"Not in the list? Press + and pick {who}. If macOS asks to quit it, choose Later.")
         still = (f"click {who} under {name}, press -, then press + and pick {who} again. "
                  "If macOS asks to quit it, choose Later.")
         if key == "accessibility" and new_control_page():
-            name = control_page()
             how = (f"let {who} control Roblox.\n\n"
                    f"1. In Privacy & Security, open {name} and pick {who}. Not in the list? Press + and pick it.\n"
                    "2. Click Choose Apps and pick Roblox.\n"

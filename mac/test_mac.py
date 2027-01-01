@@ -137,8 +137,12 @@ check("System & App Protection Override" in asked[1][0] and "pick Roblox" in ask
       and "At Any Time" in asked[1][0] and "Roblox is in its list" in asked[2][0] and "Screen Recording" in asked[0][0]
       and "Input Monitoring" in asked[3][0] and opened[1][1].endswith("Privacy_Accessibility"),
       "macOS 27.3: the new page, only for Roblox", asked)
-M.mac_version = lambda: (27, 2)
-check(M.control_page() == "Accessibility", "macOS 27.2: still Accessibility")
+names = []
+for v in ((26, 7), (27, 0), (27, 2), (27, 3)):
+    M.mac_version = lambda v=v: v
+    names.append(M.control_page())
+check(names == ["Accessibility"] + ["Device Control and Data Access"] * 2 + ["System & App Protection Override"],
+      "the page is called what this macOS calls it", names)
 M.mac_version = real_version
 M.platform, real_platform = types.SimpleNamespace(mac_ver=lambda: ("27.3.1", ("", "", ""), "arm64")), M.platform
 check(M.mac_version() == (27, 3) and M.new_control_page(), "27.3.1 counts as 27.3", M.mac_version())

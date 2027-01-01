@@ -16,11 +16,14 @@ For Macs with an Apple chip (M1 or newer).
    GLASSMACRO in each. Its pop-up closes by itself when the switch is on:
      - Screen & System Audio Recording  (so it can see the game)
      - Accessibility                    (so it can press keys and click)
+       On macOS 27 it's called Device Control and Data Access.
        On macOS 27.3 or newer this one is called System & App Protection
        Override: pick it there, click Choose Apps, pick Roblox, and set it to
        At Any Time. Don't click Override System Protections.
      - Input Monitoring                 (so F1 / F2 work)
-   After the last one GlassMacro opens again by itself.
+   After the last one GlassMacro opens again by itself. If macOS then asks
+   to "bypass the system private window picker", click Allow: that's how it
+   sees the game.
    After a new version you do this again (macOS sees it as a new app).
 
 4. TEST (about 10 minutes)
