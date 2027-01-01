@@ -20,6 +20,9 @@ on:
       only:
         description: words = only check Apple's text reader (1 minute), no build. switches = only check how this macOS takes the steps test
         default: ""
+      app_run:
+        description: for switches - the run whose GlassMacro.app it opens
+        default: ""
 
 permissions:
   contents: read
@@ -39,12 +42,21 @@ jobs:
 
   switches:
     if: inputs.only == 'switches'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ inputs.mac || 'macos-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Does macOS mind a switch written by hand?
-        run: bash mac/tcc_probe.sh
+      - name: What makes the permission service stop?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.app_run }} -n GlassMacro-mac -D got
+          hdiutil attach -quiet -nobrowse -mountpoint /tmp/dmg got/GlassMacro.dmg
+          mkdir -p dist && cp -R /tmp/dmg/GlassMacro.app dist/
+          bash mac/tcc_probe.sh "$PWD/dist/GlassMacro.app"
 
   mac:
     if: inputs.only == ''
