@@ -46,7 +46,7 @@ CLOSE_AFTER = float(os.environ.get("GLASSMAC_CLOSE_AFTER") or 0)
 PLAY = float(os.environ.get("GLASSMAC_PLAY") or 0)
 QUIET = SIM or CLOSE_AFTER > 0 or PLAY > 0 or os.environ.get("GLASSMAC_CHECK_ONLY") == "1"
 FROZEN = bool(getattr(sys, "frozen", False))             # GlassMacro.app
-MAC_TEST_VER = "mac-beta-4"
+MAC_TEST_VER = "mac-beta-5"
 
 # ---- where everything goes (set before glassmacro reads LOCALAPPDATA) -------
 if SIM:
@@ -132,6 +132,7 @@ class MacBackend:
         self._roblox_pid = None
         self._wins = (-9.0, [])
         self._away = (-9.0, [])
+        self.loop_running = False           # True once GlassMacro's window runs
 
     # display (asked of macOS at most every 2 seconds)
     def _cached(self, key, fn):
@@ -377,7 +378,22 @@ class MacBackend:
             out.append((int(w.get("kCGWindowNumber")), int(w.get("kCGWindowOwnerPID")), box))
         return out
 
+    def _turn(self, secs=0.0):
+        """Wait, and let macOS tell us what changed. NSWorkspace only hears which
+        app is in front when the main loop turns. During the start check nobody
+        turns it yet, so Roblox came to the front and the answer stayed "no"."""
+        end = time.monotonic() + secs
+        if not self.loop_running and threading.current_thread() is threading.main_thread():
+            try:
+                from Foundation import NSDate, NSRunLoop
+                NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(max(secs, 0.001)))
+            except Exception:
+                mlog_exc("turning the main loop")
+        time.sleep(max(0.0, end - time.monotonic()))
+
     def front_pid(self):
+        if not self.loop_running:
+            self._turn()
         app = self.AK.NSWorkspace.sharedWorkspace().frontmostApplication()
         return int(app.processIdentifier()) if app is not None else 0
 
@@ -403,14 +419,14 @@ class MacBackend:
             if self.front_pid() == pid:
                 mlog("brought Roblox to the front (NSRunningApplication)", once="act1")
                 return True
-            time.sleep(0.02)
+            self._turn(0.02)
         bid = str(app.bundleIdentifier() or "com.roblox.RobloxPlayer")
         subprocess.run(["open", "-b", bid], capture_output=True, timeout=10)
-        for _ in range(50):
+        for _ in range(75):           # a full-screen app slides in, that takes a second
             if self.front_pid() == pid:
                 mlog(f"brought Roblox to the front (open -b {bid})", once="act2")
                 return True
-            time.sleep(0.02)
+            self._turn(0.02)
         mlog("could NOT bring Roblox to the front", once="act3")
         return False
 
@@ -492,6 +508,9 @@ class MacBackend:
         try:
             from ApplicationServices import AXIsProcessTrusted
             out["accessibility"] = bool(AXIsProcessTrusted())
+            if out["accessibility"] and new_control_page() and not self.Q.CGPreflightPostEventAccess() \
+                    and self.control_details().get("Roblox allowed") is False:
+                out["accessibility"] = False        # 27.3: allowed, but for other apps than Roblox
         except Exception as exc:
             out["accessibility"] = f"unknown ({exc!r})"
         try:
@@ -1032,6 +1051,17 @@ def _spi(action, param, pv, winini):
     return 0
 
 
+def _monitor_info(mon, pmi):
+    """The main screen, in Tk's units: GlassMacro's window opens where it was last time."""
+    mi = _obj(pmi)
+    left, top, right, bottom = B.work_area_points()
+    w, h = B.points()
+    for name, box in (("mon", (0, 0, w, h)), ("work", (left, top, right, bottom))):
+        r = getattr(mi, name)
+        r.left, r.top, r.right, r.bottom = box
+    return 1
+
+
 USER32 = {
     "SendInput": _send_input, "GetCursorPos": _get_cursor, "GetSystemMetrics": _metrics,
     "GetAsyncKeyState": _async_key, "GetKeyState": _key_state,
@@ -1048,7 +1078,7 @@ USER32 = {
     "GetDpiForSystem": lambda: int(round(96 * B.scale())),
     "SystemParametersInfoW": _spi, "FindWindowW": lambda *a: 0, "LoadIconW": lambda *a: 0,
     "GetParent": lambda *a: 0, "MonitorFromPoint": lambda *a: 1,
-    "MonitorFromWindow": lambda *a: 1,
+    "MonitorFromWindow": lambda *a: 1, "MonitorFromRect": lambda *a: 1, "GetMonitorInfoW": _monitor_info,
 }
 
 
@@ -1744,7 +1774,10 @@ def self_check(gm):
         if hasattr(B, "control_details"):
             mlog(f"control: {B.control_details()}")
         missing = [k for k, v in perms.items() if v is False]
-        if not QUIET and missing:
+        if QUIET and IS_MAC:
+            mlog(f"a new copy gets this answer: {allowed_now()}")
+        if not QUIET and missing and "--no-ask" not in sys.argv:
+            clear_old_switches(missing)
             B.ask_permissions()
             who = "GlassMacro" if FROZEN else "Terminal"
             mlog(f"ASKED for permissions ({', '.join(missing)}). Allow {who} in System Settings > "
@@ -2039,22 +2072,96 @@ def control_page():
     return "System & App Protection Override" if new_control_page() else "Accessibility"
 
 
+def _dialog(text, buttons):
+    return ["osascript", "-e", "display dialog " + json.dumps(text, ensure_ascii=False)
+            + ' with title "GlassMacro" buttons {' + ", ".join(json.dumps(b) for b in buttons)
+            + "} default button " + json.dumps(buttons[-1])]
+
+
+def _pressed(out):
+    return (out or "").strip().partition(":")[2].split(",")[0]
+
+
 def ask(text, buttons):
     """A small Mac pop-up. The button pressed, or ""."""
-    got = subprocess.run(["osascript", "-e", "display dialog " + json.dumps(text, ensure_ascii=False)
-                          + ' with title "GlassMacro" buttons {' + ", ".join(json.dumps(b) for b in buttons)
-                          + "} default button " + json.dumps(buttons[-1])], capture_output=True, text=True).stdout
-    return got.strip().partition(":")[2].split(",")[0]
+    return _pressed(subprocess.run(_dialog(text, buttons), capture_output=True, text=True).stdout)
+
+
+def ask_until(text, buttons, done, every=1.5):
+    """The same pop-up, but it closes by itself as soon as done() says yes: "on"."""
+    pop = subprocess.Popen(_dialog(text, buttons), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    while pop.poll() is None:
+        if done():
+            pop.terminate()
+            pop.wait()
+            return "on"
+        time.sleep(every)
+    return _pressed(pop.stdout.read())
+
+
+def allowed_now():
+    """What macOS allows right now. An app that's already open keeps getting the
+    old answer for Screen Recording and Input Monitoring, so a new copy of this
+    one asks (--allowed: it prints the answer and closes). None: no answer."""
+    me = [sys.executable] + ([] if FROZEN else [os.path.abspath(__file__)])
+    try:
+        out = subprocess.run(me + ["--allowed"], capture_output=True, text=True, timeout=25).stdout
+        return json.loads(out.strip().splitlines()[-1])
+    except Exception:
+        mlog_exc("asking macOS again")
+        return None
+
+
+BUNDLE = "io.github.ariliux.glassmacro"
+TCC = {"screen_recording": "ScreenCapture", "accessibility": "Accessibility", "input_monitoring": "ListenEvent"}
+
+
+def clear_old_switches(missing):
+    """After an update macOS still shows GlassMacro's switches as on, but they
+    belong to the version before: on and blocked at the same time. Once per
+    version, take out our own old entries, so what the page shows is true."""
+    if not FROZEN or not IS_MAC:
+        return                                  # from Terminal they're Terminal's switches: never touch those
+    mark = os.path.join(DATA, "mac-switches.json")
+    try:
+        with open(mark, encoding="utf-8") as fh:
+            if json.load(fh).get("cleared_for") == MAC_TEST_VER:
+                return
+    except Exception:
+        pass
+    try:
+        from Foundation import NSBundle
+        if str(NSBundle.mainBundle().bundleIdentifier() or "") != BUNDLE:
+            return
+        for key in missing:
+            if key in TCC:
+                got = subprocess.run(["/usr/bin/tccutil", "reset", TCC[key], BUNDLE],
+                                     capture_output=True, text=True, timeout=15)
+                mlog(f"old switch taken out ({key}): {(got.stdout + got.stderr).strip()[:160] or got.returncode}")
+        with open(mark, "w", encoding="utf-8") as fh:
+            json.dump({"cleared_for": MAC_TEST_VER}, fh)
+    except Exception:
+        mlog_exc("taking out the old switches")
+
+
+def open_again(*extra):
+    app = sys.executable.split("/Contents/")[0]
+    subprocess.Popen(["/bin/sh", "-c", 'sleep 1.5; open -n "$0" --args "$@"', app, *extra], start_new_session=True)
 
 
 def permission_guide(missing, who):
-    """The switches to turn on, one at a time, then GlassMacro opens again.
-    True: it's opening again, so this one has to close."""
-    todo = [PRIVACY[k] for k in missing if k in PRIVACY]
-    for i, (name, pane) in enumerate(todo):
+    """The switches to turn on, one at a time. Each step looks by itself if the
+    switch is really on and goes to the next one, and after the last one
+    GlassMacro opens again. True: it's opening again, so this one has to close."""
+    todo = [k for k in missing if k in PRIVACY]
+    turned_on = 0
+    for i, key in enumerate(todo):
+        name, pane = PRIVACY[key]
         how = (f"turn on {who} under {name}.\n\n"
                f"Not in the list? Press + and pick {who}. If macOS asks to quit it, choose Later.")
-        if pane == "Privacy_Accessibility" and new_control_page():
+        still = (f"click {who} under {name}, press -, then press + and pick {who} again. "
+                 "If macOS asks to quit it, choose Later.")
+        if key == "accessibility" and new_control_page():
             name = control_page()
             how = (f"let {who} control Roblox.\n\n"
                    f"1. In Privacy & Security, open {name} and pick {who}. Not in the list? Press + and pick it.\n"
@@ -2062,21 +2169,38 @@ def permission_guide(missing, who):
                    "3. In the menu next to Roblox, choose At Any Time.\n\n"
                    f"Don't click Override System Protections: {who} only needs Roblox. "
                    "If macOS asks to quit it, choose Later.")
-        subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?" + pane])
-        last = i == len(todo) - 1
-        got = ask(f"Step {i + 1} of {len(todo)}: {how}",
-                  ["Not now", "Done, open GlassMacro again" if last else "Next"])
-        mlog(f"permission step {i + 1}/{len(todo)} ({name}): {got or 'closed'}")
-        if not got or got == "Not now":
-            return False
-    if todo and FROZEN:
-        app = sys.executable.split("/Contents/")[0]
-        subprocess.Popen(["/bin/sh", "-c", 'sleep 1.5; open -n "$0"', app], start_new_session=True)
-        return True
-    if todo:
+            still = (f"open {name}, click {who} and check that Roblox is in its list and set to At Any Time. "
+                     "If it is, take Roblox out of the list and add it again.")
+
+        def on():
+            return (allowed_now() or {}).get(key) is True
+        text, buttons, asked = f"Step {i + 1} of {len(todo)}: {how}", ["Not now", "It's on"], 0
+        while True:
+            subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?" + pane])
+            got = ask_until(text + "\n\nThis closes by itself when it's on.", buttons, on)
+            good = got == "on" or got == "It's on" and on()
+            mlog(f"permission step {i + 1}/{len(todo)} ({name}): {got or 'closed'}, {'on' if good else 'still off'}")
+            if good:
+                turned_on += 1
+                break
+            if got == "Go on anyway":
+                break
+            if got != "It's on":                  # Not now, or the pop-up was closed
+                if turned_on and FROZEN:          # what is on now only counts after opening again
+                    open_again("--no-ask")
+                    return True
+                return False
+            asked += 1
+            text = f"Step {i + 1} of {len(todo)}: macOS says it's still off.\n\nDoes the switch look on? Then {still}"
+            if asked > 1:
+                buttons = ["Not now", "Go on anyway", "It's on"]
+    if not todo:
+        return False
+    if FROZEN:
+        open_again(*([] if turned_on == len(todo) else ["--no-ask"]))
+    else:
         ask("Now quit Terminal (Cmd + Q), open it again and start GlassMacro the same way.", ["OK"])
-        return True
-    return False
+    return True
 
 
 def mac_name():
@@ -2131,6 +2255,9 @@ def mac_window(app):
 
 
 def main():
+    if "--allowed" in sys.argv:             # only asked what macOS allows right now (allowed_now)
+        print(json.dumps(MacBackend().permissions() if IS_MAC else {}), flush=True)
+        return
     install()
     mac_name()
     atexit.register(release_all, "exit")
@@ -2172,6 +2299,7 @@ def main():
             close = max(close, page_tour(app) + 2)
         if close:
             app.after(int(close * 1000), app.destroy)
+        B.loop_running = True
         app.mainloop()
     except Exception:
         mlog_exc("running GlassMacro")

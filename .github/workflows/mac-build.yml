@@ -87,6 +87,10 @@ jobs:
           cat "$APPDATA_GM/mac-test/mac-test-log.txt" | tee -a "$LOG"
           mkdir -p pages && cp "$APPDATA_GM"/mac-test/shot-*page-*.jpg pages/ 2>/dev/null || echo "no page pictures"
 
+      - name: The permission steps, like a tester does them
+        continue-on-error: true
+        run: bash mac/check_steps.sh "$APPDATA_GM" "$PWD/steps"
+
       - name: The Mac parts, checked
         run: venv/bin/python mac/test_mac.py
 
@@ -105,10 +109,12 @@ jobs:
           rm -rf "$APPDATA_GM"
           open -n dist/RobloxPlayer.app --args "$PWD/pretend.txt" 10 42
           sleep 8
+          open -a TextEdit; sleep 4        # something else in front: GlassMacro has to bring Roblox back
           GLASSMAC_PLAY=100 perl -e 'alarm shift; exec @ARGV' 300 dist/GlassMacro.app/Contents/MacOS/GlassMacro || echo "exit $?"
           pkill -f RobloxPlayer || true
           mkdir -p play && cp "$APPDATA_GM"/mac-test/*.jpg "$APPDATA_GM"/mac-test/mac-test-log.txt "$APPDATA_GM"/log.txt pretend.txt play/ || true
           echo "===== GlassMacro's log ====="; cat "$APPDATA_GM/log.txt"
+          grep -E "to the front|INPUT CHECK" play/mac-test-log.txt || true
           echo "===== how it did ====="
           venv/bin/python mac/check_play.py pretend.txt 3 play/mac-test-log.txt
 
@@ -129,6 +135,7 @@ jobs:
             mac-test-log.txt
             pages/
             play/
+            steps/
 
       - name: Did it play right?
         if: steps.play.outcome == 'failure'

@@ -90,34 +90,105 @@ del sys.modules["Foundation"]
 if foundation:
     sys.modules["Foundation"] = foundation
 
-# --- the permission steps
-opened, asked, answers = [], [], []
+# --- the permission steps: each one looks by itself if the switch is really on
+opened, asked, answers, state = [], [], [], {}
+real_sub, real_until, real_dialog = M.subprocess, M.ask_until, M._dialog
+ALL3 = ["screen_recording", "accessibility", "input_monitoring"]
+
+
+def pretend_user(text, buttons, done):
+    """What a tester does at a pop-up: "flip" turns the switch on, the rest are buttons."""
+    asked.append((text, buttons))
+    what = answers.pop(0)
+    if what.startswith("flip"):
+        state[ALL3[sum(state.values())]] = True
+        return "on" if done() else "never closed"
+    return what
+
+
+def guide(missing, *what):
+    opened.clear(), asked.clear(), state.clear(), state.update({k: k not in missing for k in ALL3})
+    answers[:] = what
+    return M.permission_guide_real(missing, "GlassMacro")
+
+
 M.subprocess = types.SimpleNamespace(Popen=lambda c, **k: opened.append(c), run=M.subprocess.run)
-M.ask = lambda text, buttons: (asked.append((text, buttons)), answers.pop(0))[1]
-answers[:] = ["Next", "Next", "Done, open GlassMacro again"]
+M.ask_until, M.allowed_now = pretend_user, lambda: dict(state)
 M.FROZEN, sys_exe, sys.executable = True, sys.executable, "/Applications/GlassMacro.app/Contents/MacOS/GlassMacro"
-ok = M.permission_guide_real(["screen_recording", "accessibility", "input_monitoring"], "GlassMacro")
+ok = guide(ALL3, "flip", "flip", "flip")
 check(ok is True and len(asked) == 3 and "Step 2 of 3" in asked[1][0] and "Accessibility" in asked[1][0]
       and [c[1].rsplit("?")[1] for c in opened[:3]] == ["Privacy_ScreenCapture", "Privacy_Accessibility",
-                                                        "Privacy_ListenEvent"], "three steps, each opens its page", asked)
-check(opened[3][-1].replace("\\", "/").endswith("/Applications/GlassMacro.app"), "then it opens GlassMacro again",
-      opened[3:])
-opened.clear(), asked.clear()
+                                                        "Privacy_ListenEvent"],
+      "three steps, each opens its page and goes on by itself", asked)
+check(len(opened) == 4 and opened[3][-1].replace("\\", "/").endswith("/Applications/GlassMacro.app")
+      and "--no-ask" not in opened[3], "then it opens GlassMacro again", opened[3:])
+ok = guide(["input_monitoring"], "It's on", "It's on", "It's on", "flip")
+check(ok is True and len(asked) == 4 and "still off" in asked[1][0] and "press +" in asked[1][0]
+      and "Go on anyway" not in asked[1][1] and "Go on anyway" in asked[2][1] and len(opened) == 5,
+      "'It's on' while macOS says no: it says so and stays, instead of opening again", asked)
+ok = guide(["screen_recording"], "It's on", "It's on", "Go on anyway")
+check(ok is True and "--no-ask" in opened[-1], "Go on anyway: opens again and doesn't ask", opened)
+check(guide(ALL3, "Not now") is False and len(opened) == 1, "Not now: carries on without", opened)
+check(guide(ALL3, "flip", "") is True and "--no-ask" in opened[-1], "one is on, then the pop-up is closed: opens "
+      "again so that one counts, and doesn't ask", opened)
 M.mac_version, real_version = (lambda: (27, 3)), M.mac_version
-answers[:] = ["Next", "Next", "Done, open GlassMacro again"]
-M.permission_guide_real(["screen_recording", "accessibility", "input_monitoring"], "GlassMacro")
+guide(ALL3, "flip", "It's on", "flip", "flip")
 check("System & App Protection Override" in asked[1][0] and "pick Roblox" in asked[1][0]
-      and "At Any Time" in asked[1][0] and "Screen Recording" in asked[0][0] and "Input Monitoring" in asked[2][0]
-      and opened[1][1].endswith("Privacy_Accessibility"), "macOS 27.3: the new page, only for Roblox", asked)
+      and "At Any Time" in asked[1][0] and "Roblox is in its list" in asked[2][0] and "Screen Recording" in asked[0][0]
+      and "Input Monitoring" in asked[3][0] and opened[1][1].endswith("Privacy_Accessibility"),
+      "macOS 27.3: the new page, only for Roblox", asked)
 M.mac_version = lambda: (27, 2)
 check(M.control_page() == "Accessibility", "macOS 27.2: still Accessibility")
 M.mac_version = real_version
 M.platform, real_platform = types.SimpleNamespace(mac_ver=lambda: ("27.3.1", ("", "", ""), "arm64")), M.platform
 check(M.mac_version() == (27, 3) and M.new_control_page(), "27.3.1 counts as 27.3", M.mac_version())
 M.platform = real_platform
-answers[:] = ["Not now"]
-check(M.permission_guide_real(["accessibility"], "GlassMacro") is False, "Not now: carries on without")
-M.FROZEN, sys.executable = False, sys_exe
+M.FROZEN, sys.executable, M.subprocess, M.ask_until = False, sys_exe, real_sub, real_until
+
+# the pop-up itself (a small Python stands in for macOS's)
+looks = []
+M._dialog = lambda text, buttons: [sys.executable, "-c", "import time; time.sleep(30)"]
+t = time.time()
+check(M.ask_until("?", ["OK"], lambda: looks.append(1) or len(looks) > 2, every=0.05) == "on" and time.time() - t < 15,
+      "the pop-up closes by itself when the switch is on")
+M._dialog = lambda text, buttons: [sys.executable, "-c", "print('button returned:It\\'s on')"]
+check(M.ask_until("?", ["OK"], lambda: False, every=0.05) == "It's on", "...or says which button you pressed")
+M._dialog = lambda text, buttons: [sys.executable, "-c", "raise SystemExit(1)"]
+check(M.ask_until("?", ["OK"], lambda: False, every=0.05) == "", "...or that it was closed")
+M._dialog = real_dialog
+
+# after an update: its own old switches go, once per version, and only for the app
+ran, real_mac = [], M.IS_MAC
+bundle = [M.BUNDLE]
+sys.modules["Foundation"] = types.SimpleNamespace(NSBundle=types.SimpleNamespace(mainBundle=lambda: types.SimpleNamespace(
+    bundleIdentifier=lambda: bundle[0])))
+M.subprocess = types.SimpleNamespace(run=lambda c, **k: ran.append(c) or types.SimpleNamespace(
+    stdout="Successfully reset", stderr="", returncode=0))
+M.IS_MAC = True
+M.clear_old_switches(ALL3)
+check(not ran, "from Terminal: the switches are Terminal's, nothing is taken out", ran)
+M.FROZEN = True
+bundle[0] = "com.apple.Terminal"
+M.clear_old_switches(ALL3)
+check(not ran, "only ever GlassMacro's own switches", ran)
+bundle[0] = M.BUNDLE
+M.clear_old_switches(["screen_recording", "input_monitoring"])
+check([c[1:] for c in ran] == [["reset", "ScreenCapture", M.BUNDLE], ["reset", "ListenEvent", M.BUNDLE]],
+      "a new version takes out its old switches that don't work any more", ran)
+M.clear_old_switches(ALL3)
+check(len(ran) == 2, "...once per version", ran)
+M.FROZEN, M.IS_MAC, M.subprocess = False, real_mac, real_sub
+if foundation is None:
+    sys.modules.pop("Foundation", None)
+else:
+    sys.modules["Foundation"] = foundation
+
+# --- the window opens where it was last time (needs the screen's work area)
+spot = types.SimpleNamespace(settings={"window": {"w": 900, "h": 600, "x": 200, "y": 90}})
+check(gm.GlassMacro._saved_window(spot, 1) == (900, 600, 200, 90), "the window's place is kept",
+      gm.GlassMacro._saved_window(spot, 1))
+spot.settings["window"]["x"] = 5000
+check(gm.GlassMacro._saved_window(spot, 1) is None, "...but not when it would be off the screen")
 
 # --- where presses and moves go in, and Roblox on another Space
 def pretend_quartz(allowed, windows=()):
@@ -161,7 +232,8 @@ M.B = pretend_quartz(True, [dict(win, kCGWindowAlpha=0), dict(win, kCGWindowBoun
                             dict(win, kCGWindowBounds={"Width": 500, "Height": 500})])[0]
 check(M._roblox_ids() == [] and not gm.roblox_hwnd(), "only invisible or tiny windows: no window, like before")
 M.B = real_B
-asked.clear(), answers.__setitem__(slice(None), ["OK"])
+asked.clear()
+M.ask = lambda text, buttons: (asked.append((text, buttons)), "OK")[1]
 M.QUIET, M.mac_version = False, lambda: (27, 3)
 M.input_blocked()
 check(len(asked) == 1 and "At Any Time" in asked[0][0] and "System & App Protection Override" in asked[0][0],
