@@ -92,7 +92,7 @@ if foundation:
 
 # --- the permission steps: each one looks by itself if the switch is really on
 opened, asked, answers, state = [], [], [], {}
-real_sub, real_until, real_dialog = M.subprocess, M.ask_until, M._dialog
+real_sub, real_until, real_dialog, real_corner = M.subprocess, M.ask_until, M._dialog, M._corner
 ALL3 = ["screen_recording", "accessibility", "input_monitoring"]
 
 
@@ -147,6 +147,12 @@ M.FROZEN, sys.executable, M.subprocess, M.ask_until = False, sys_exe, real_sub, 
 
 # the pop-up itself (a small Python stands in for macOS's)
 looks = []
+M._corner = lambda text, buttons: [sys.executable, "-c", "raise SystemExit('no window')"]
+M._dialog = lambda text, buttons: [sys.executable, "-c", "print('button returned:Not now')"]
+check(M.ask_until("?", ["OK"], lambda: False, every=0.05) == "Not now", "no small window: Apple's own pop-up takes over")
+M._corner = lambda text, buttons: [sys.executable, "-c", "print('button returned:It\\'s on')"]
+check(M.ask_until("?", ["OK"], lambda: False, every=0.05) == "It's on", "the small window's answer counts, no second pop-up")
+M._corner = lambda text, buttons: M._dialog(text, buttons)
 M._dialog = lambda text, buttons: [sys.executable, "-c", "import time; time.sleep(30)"]
 t = time.time()
 check(M.ask_until("?", ["OK"], lambda: looks.append(1) or len(looks) > 2, every=0.05) == "on" and time.time() - t < 15,
@@ -155,7 +161,7 @@ M._dialog = lambda text, buttons: [sys.executable, "-c", "print('button returned
 check(M.ask_until("?", ["OK"], lambda: False, every=0.05) == "It's on", "...or says which button you pressed")
 M._dialog = lambda text, buttons: [sys.executable, "-c", "raise SystemExit(1)"]
 check(M.ask_until("?", ["OK"], lambda: False, every=0.05) == "", "...or that it was closed")
-M._dialog = real_dialog
+M._dialog, M._corner = real_dialog, real_corner
 
 # after an update: its own old switches go, once per version, and only for the app
 ran, real_mac = [], M.IS_MAC

@@ -24,6 +24,7 @@ import datetime
 import glob
 import importlib
 import json
+import math
 import os
 import platform
 import queue
@@ -2087,25 +2088,95 @@ def ask(text, buttons):
     return _pressed(subprocess.run(_dialog(text, buttons), capture_output=True, text=True).stdout)
 
 
+def _itself():
+    return [sys.executable] + ([] if FROZEN else [os.path.abspath(__file__)])
+
+
+def _corner(text, buttons):
+    return _itself() + ["--say", json.dumps([text, buttons])]
+
+
+def say(text, buttons):
+    """--say: one permission step in a small window at the left edge. Apple's own
+    pop-up always opens in the middle, on top of the switches it talks about."""
+    import AppKit as A
+    from Foundation import NSMakeRect, NSObject
+
+    class GlassMacroStep(NSObject):
+        def press_(self, sender):
+            print("button returned:" + str(sender.title()), flush=True)
+            os._exit(0)
+
+    def alone():                                # GlassMacro is gone: so is this
+        while os.getppid() != 1:
+            time.sleep(1)
+        os._exit(0)
+    threading.Thread(target=alone, daemon=True).start()
+
+    app = A.NSApplication.sharedApplication()
+    app.setActivationPolicy_(A.NSApplicationActivationPolicyAccessory)     # no second icon in the Dock
+    pad, wide, hand = 18, 300, GlassMacroStep.alloc().init()
+    views, y = [], pad
+    x = pad + wide
+    for title in reversed(buttons):
+        b = A.NSButton.buttonWithTitle_target_action_(title, hand, "press:")
+        b.sizeToFit()
+        size = b.frame().size
+        x -= size.width
+        b.setFrame_(NSMakeRect(x, y, size.width, size.height))
+        x -= 8
+        views.append(b)
+    views[0].setKeyEquivalent_("\r")            # the last one is the blue one
+    y += size.height + 14
+    head, _, rest = text.partition("\n\n")
+    for words, font in ((rest, A.NSFont.systemFontOfSize_(12)), (head, A.NSFont.boldSystemFontOfSize_(13))):
+        if words:
+            t = A.NSTextField.wrappingLabelWithString_(words)
+            t.setFont_(font)
+            t.setSelectable_(False)
+            high = math.ceil(t.cell().cellSizeForBounds_(NSMakeRect(0, 0, wide, 10000)).height)
+            t.setFrame_(NSMakeRect(pad, y, wide, high))
+            y += high + 10
+            views.append(t)
+    win = A.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+        NSMakeRect(0, 0, wide + 2 * pad, y + 4),
+        A.NSWindowStyleMaskTitled | A.NSWindowStyleMaskNonactivatingPanel, A.NSBackingStoreBuffered, False)
+    win.setTitle_("GlassMacro")
+    win.setLevel_(A.NSFloatingWindowLevel)
+    win.setHidesOnDeactivate_(False)
+    win.setCollectionBehavior_(A.NSWindowCollectionBehaviorCanJoinAllSpaces
+                               | A.NSWindowCollectionBehaviorFullScreenAuxiliary)
+    for v in views:
+        win.contentView().addSubview_(v)
+    room = A.NSScreen.screens()[0].visibleFrame()
+    win.setFrameTopLeftPoint_((room.origin.x + 14, room.origin.y + room.size.height - 60))
+    win.orderFrontRegardless()
+    app.run()
+
+
 def ask_until(text, buttons, done, every=1.5):
-    """The same pop-up, but it closes by itself as soon as done() says yes: "on"."""
-    pop = subprocess.Popen(_dialog(text, buttons), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    while pop.poll() is None:
-        if done():
-            pop.terminate()
-            pop.wait()
-            return "on"
-        time.sleep(every)
-    return _pressed(pop.stdout.read())
+    """A pop-up that closes by itself as soon as done() says yes: "on". Else the
+    button pressed, or ""."""
+    for kind in (_corner, _dialog):             # the small window, or Apple's own if that one fails
+        pop = subprocess.Popen(kind(text, buttons), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        while pop.poll() is None:
+            if done():
+                pop.terminate()
+                pop.wait()
+                return "on"
+            time.sleep(every)
+        said, wrong = pop.communicate()
+        if _pressed(said) or kind is _dialog:
+            return _pressed(said)
+        mlog(f"the small window didn't work, using Apple's pop-up: {wrong.strip()[-300:]}")
 
 
 def allowed_now():
     """What macOS allows right now. An app that's already open keeps getting the
     old answer for Screen Recording and Input Monitoring, so a new copy of this
     one asks (--allowed: it prints the answer and closes). None: no answer."""
-    me = [sys.executable] + ([] if FROZEN else [os.path.abspath(__file__)])
     try:
-        out = subprocess.run(me + ["--allowed"], capture_output=True, text=True, timeout=25).stdout
+        out = subprocess.run(_itself() + ["--allowed"], capture_output=True, text=True, timeout=25).stdout
         return json.loads(out.strip().splitlines()[-1])
     except Exception:
         mlog_exc("asking macOS again")
@@ -2257,6 +2328,9 @@ def mac_window(app):
 def main():
     if "--allowed" in sys.argv:             # only asked what macOS allows right now (allowed_now)
         print(json.dumps(MacBackend().permissions() if IS_MAC else {}), flush=True)
+        return
+    if "--say" in sys.argv:                 # one permission step, in its own small window (ask_until)
+        say(*json.loads(sys.argv[sys.argv.index("--say") + 1]))
         return
     install()
     mac_name()
