@@ -18,7 +18,7 @@ on:
         description: normal, or session to press keys and move the mouse like on macOS 27.3
         default: normal
       only:
-        description: words = only check Apple's text reader (1 minute), no build
+        description: words = only check Apple's text reader (1 minute), no build. switches = only check how this macOS takes the steps test
         default: ""
 
 permissions:
@@ -37,8 +37,17 @@ jobs:
           venv/bin/python -m pip install -q pillow numpy opencv-python-headless pyobjc-framework-Vision
           venv/bin/python mac/vision_probe.py
 
+  switches:
+    if: inputs.only == 'switches'
+    runs-on: ${{ inputs.mac || 'macos-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Does macOS mind a switch written by hand?
+        run: bash mac/tcc_probe.sh
+
   mac:
-    if: inputs.only != 'words'
+    if: inputs.only == ''
     runs-on: ${{ inputs.mac || 'macos-latest' }}   # Apple chip (M1 or newer)
     timeout-minutes: 40
     env:

@@ -116,7 +116,7 @@ M.subprocess = types.SimpleNamespace(Popen=lambda c, **k: opened.append(c), run=
 M.ask_until, M.allowed_now = pretend_user, lambda: dict(state)
 M.FROZEN, sys_exe, sys.executable = True, sys.executable, "/Applications/GlassMacro.app/Contents/MacOS/GlassMacro"
 ok = guide(ALL3, "flip", "flip", "flip")
-check(ok is True and len(asked) == 3 and "Step 2 of 3" in asked[1][0] and "Accessibility" in asked[1][0]
+check(ok is True and len(asked) == 3 and "Step 2 of 3" in asked[1][0] and M.control_page() in asked[1][0]
       and [c[1].rsplit("?")[1] for c in opened[:3]] == ["Privacy_ScreenCapture", "Privacy_Accessibility",
                                                         "Privacy_ListenEvent"],
       "three steps, each opens its page and goes on by itself", asked)
