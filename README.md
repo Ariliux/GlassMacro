@@ -16,6 +16,11 @@
 </p>
 
 <p align="center">
+  The only official places to get GlassMacro are <a href="https://glassmacro.com">glassmacro.com</a>,
+  <a href="https://github.com/Ariliux/GlassMacro">this GitHub page</a> and our <a href="https://discord.gg/BPVF43sKrW">Discord</a>.
+</p>
+
+<p align="center">
   <a href="../../releases/latest"><b>Download</b></a> ·
   <a href="#setting-it-up"><b>Set it up</b></a> ·
   <a href="#if-something-goes-wrong"><b>Problems?</b></a> ·
