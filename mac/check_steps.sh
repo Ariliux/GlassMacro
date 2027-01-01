@@ -15,6 +15,8 @@ allow() {
   now=$(date +%s)
   sudo sqlite3 "$DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier_type, indirect_object_identifier, flags, last_modified) VALUES ('$1', '$ID', 0, 2, 3, 1, 0, 'UNUSED', 0, $now);" \
     && echo "$(date +%H:%M:%S) switched on: $1"
+  sudo killall tccd                              # macOS 26's permission service breaks when its file changes
+                                                 # under it (even screencapture fails): it starts again by itself
 }
 wait_for() {                                     # wait_for <text> <how many> <seconds>
   for _ in $(seq "$3"); do
