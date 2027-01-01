@@ -3,6 +3,8 @@
 # turns on its three switches one at a time (by writing them where macOS keeps
 # them - a real Mac doesn't let you). Each step has to notice by itself, and
 # GlassMacro has to open again with everything allowed.
+# It needs a fresh Mac: right after the pretend match, macOS 26's permission
+# service sometimes stopped answering (even screencapture failed).
 #   bash mac/check_steps.sh <GlassMacro's data folder> <folder for pictures>
 DATA="$1"; OUT="$2"; ID=io.github.ariliux.glassmacro
 LOG="$DATA/mac-test/mac-test-log.txt"
@@ -15,8 +17,6 @@ allow() {
   now=$(date +%s)
   sudo sqlite3 "$DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier_type, indirect_object_identifier, flags, last_modified) VALUES ('$1', '$ID', 0, 2, 3, 1, 0, 'UNUSED', 0, $now);" \
     && echo "$(date +%H:%M:%S) switched on: $1"
-  sudo killall tccd                              # macOS 26's permission service breaks when its file changes
-                                                 # under it (even screencapture fails): it starts again by itself
 }
 wait_for() {                                     # wait_for <text> <how many> <seconds>
   for _ in $(seq "$3"); do

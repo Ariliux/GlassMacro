@@ -18,10 +18,10 @@ on:
         description: normal, or session to press keys and move the mouse like on macOS 27.3
         default: normal
       only:
-        description: words = only check Apple's text reader (1 minute), no build. switches = only check how this macOS takes the steps test
+        description: words = only check Apple's text reader (1 minute), no build. steps = only the permission steps, with the app of app_run
         default: ""
       app_run:
-        description: for switches - the run whose GlassMacro.app it opens
+        description: for steps - the run whose GlassMacro.dmg it opens
         default: ""
 
 permissions:
@@ -39,24 +39,6 @@ jobs:
           python3 -m venv venv
           venv/bin/python -m pip install -q pillow numpy opencv-python-headless pyobjc-framework-Vision
           venv/bin/python mac/vision_probe.py
-
-  switches:
-    if: inputs.only == 'switches'
-    permissions:
-      contents: read
-      actions: read
-    runs-on: ${{ inputs.mac || 'macos-latest' }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - name: What makes the permission service stop?
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh run download ${{ inputs.app_run }} -n GlassMacro-mac -D got
-          hdiutil attach -quiet -nobrowse -mountpoint /tmp/dmg got/GlassMacro.dmg
-          mkdir -p dist && cp -R /tmp/dmg/GlassMacro.app dist/
-          bash mac/tcc_probe.sh "$PWD/dist/GlassMacro.app"
 
   mac:
     if: inputs.only == ''
@@ -135,10 +117,6 @@ jobs:
           echo "===== how it did ====="
           venv/bin/python mac/check_play.py pretend.txt 3 play/mac-test-log.txt
 
-      - name: The permission steps, like a tester does them
-        continue-on-error: true
-        run: bash mac/check_steps.sh "$APPDATA_GM" "$PWD/steps"
-
       - name: Make GlassMacro.dmg
         run: |
           mkdir dmg
@@ -161,3 +139,28 @@ jobs:
       - name: Did it play right?
         if: steps.play.outcome == 'failure'
         run: echo "The pretend Rivals run failed, see that step" && exit 1
+
+  steps:                                          # on a Mac of its own, like a new tester's
+    needs: mac
+    if: always() && (inputs.only == 'steps' || needs.mac.result == 'success')
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ${{ inputs.mac || 'macos-latest' }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: GlassMacro from the dmg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.app_run || github.run_id }} -n GlassMacro-mac -D got
+          hdiutil attach -quiet -nobrowse -mountpoint /tmp/dmg got/GlassMacro.dmg
+          mkdir -p dist && ditto /tmp/dmg/GlassMacro.app dist/GlassMacro.app
+      - name: The permission steps, like a tester does them
+        run: bash mac/check_steps.sh "/Users/runner/Library/Application Support/GlassMacro" "$PWD/steps"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: GlassMacro-steps
+          path: steps/
