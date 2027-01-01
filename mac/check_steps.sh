@@ -18,7 +18,8 @@ allow() {
 }
 wait_for() {                                     # wait_for <text> <how many> <seconds>
   for _ in $(seq "$3"); do
-    [ "$(grep -c "$1" "$LOG" 2>/dev/null)" -ge "$2" ] && return 0
+    n=$(grep -c "$1" "$LOG" 2>/dev/null)          # empty while there's no log yet
+    [ "${n:-0}" -ge "$2" ] && return 0
     sleep 1
   done
   echo "waited $3 s for: $1"; return 1

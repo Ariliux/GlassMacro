@@ -352,12 +352,20 @@ Q = types.SimpleNamespace(
     CGEventCreate=lambda x: None, CGEventGetLocation=lambda e: P(*where),
     CGEventCreateMouseEvent=lambda src, kind, pos, b: {"kind": kind, "pos": pos},
     CGEventSetIntegerValueField=lambda e, k, v: e.__setitem__(k, v),
-    CGEventCreateScrollWheelEvent=lambda s, u, n, v: {"wheel": v}, CGEventPost=lambda tap, e: posts.append(e))
+    CGEventCreateScrollWheelEvent=lambda s, u, n, v: {"wheel": v}, CGEventPost=lambda tap, e: posts.append(e),
+    CGPreflightPostEventAccess=lambda: True)
 mac = object.__new__(M.MacBackend)
 mac.Q, mac._frac, mac._went, mac._buttons = Q, [0.0, 0.0], (0.0, 0.0, -9.0), set()
 mac.scale, mac.points = (lambda: 2.0), (lambda: (1440, 900))
+# its own clock, 1 ms a move: a busy Mac can take longer than the 8 ms by itself
+real_time, tick = M.time, [50.0]
+def slow_clock():
+    tick[0] += 0.001
+    return tick[0]
+M.time = types.SimpleNamespace(monotonic=slow_clock, time=real_time.time, sleep=real_time.sleep)
 for _ in range(10):
     mac.move_rel_pixels(20, 0)
+M.time = real_time
 check(posts[-1]["pos"] == (200.0, 100.0) and sum(p[4] for p in posts) == 100,
       "ten quick moves while the pointer lags: none is lost", posts[-1])
 time.sleep(0.02)
